@@ -14,7 +14,7 @@ const shrink = (file, colors) =>
 const browser = await chromium.launch();
 const page = await browser.newPage({ viewport: { width: 1200, height: 630 } });
 await page.goto('file://' + here('./share.html'));
-await page.evaluate(() => document.fonts.ready);
+await page.evaluate('document.fonts.ready');
 await page.screenshot({ path: out('og.png') });
 shrink(out('og.png'), 32);
 
