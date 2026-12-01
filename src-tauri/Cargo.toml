@@ -55,7 +55,7 @@ sysinfo = { version = "0.39", default-features = false, features = ["system"] }
 sha2 = "0.11"
 base64 = "0.23"
 getrandom = "0.4"
-notify = { version = "8.2.0", default-features = false, features = ["macos_fsevent"] }
+notify = { version = "9.0.0", default-features = false, features = ["macos_fsevent"] }
 
 [lints.rust]
 unsafe_code = "deny"
