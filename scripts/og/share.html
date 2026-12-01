@@ -1,0 +1,100 @@
+<!doctype html>
+<meta charset="utf-8" />
+<style>
+  @font-face {
+    font-family: 'Instrument Sans';
+    font-weight: 400 700;
+    src: url('../../website/fonts/instrument-sans-latin-wght-normal.woff2');
+  }
+  @font-face {
+    font-family: 'IBM Plex Mono';
+    font-weight: 500;
+    src: url('../../website/fonts/ibm-plex-mono-latin-500-normal.woff2');
+  }
+  * {
+    margin: 0;
+    box-sizing: border-box;
+  }
+  body {
+    width: 1200px;
+    height: 630px;
+    background: #14171a;
+    color: #edefec;
+    font-family: 'Instrument Sans', sans-serif;
+    padding: 72px 80px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    position: relative;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 20px;
+    font-size: 40px;
+    font-weight: 600;
+  }
+  .brand svg {
+    width: 56px;
+    height: 56px;
+  }
+  h1 {
+    font-size: 76px;
+    line-height: 1.08;
+    font-weight: 600;
+    letter-spacing: -0.02em;
+    max-width: 980px;
+  }
+  p {
+    font-size: 32px;
+    color: #8b9299;
+    margin-top: 28px;
+    max-width: 900px;
+    line-height: 1.35;
+  }
+  .foot {
+    display: flex;
+    gap: 16px;
+    font-family: 'IBM Plex Mono', monospace;
+    font-weight: 500;
+    font-size: 22px;
+  }
+  .chip {
+    padding: 8px 16px;
+    border-radius: 4px;
+    background: #232a2f;
+    color: #8fb7ce;
+  }
+  .chip.g {
+    color: #7fa98a;
+  }
+  body:before {
+    content: '';
+    position: absolute;
+    left: 0;
+    top: 0;
+    bottom: 0;
+    width: 8px;
+    background: #2c5c7a;
+  }
+</style>
+<div class="brand">
+  <svg viewBox="0 0 32 32">
+    <rect width="32" height="32" rx="8" fill="#f4f5f3" />
+    <path
+      d="M21.5 11.3a7 7 0 1 0 0 9.4"
+      fill="none"
+      stroke="#14171a"
+      stroke-width="3.2"
+      stroke-linecap="round"
+    /></svg
+  >Chief
+</div>
+<div>
+  <h1>Your work log never leaves your laptop.</h1>
+  <p>An on-device AI chief of staff.</p>
+</div>
+<div class="foot">
+  <span class="chip g">no account</span><span class="chip g">no telemetry</span
+  ><span class="chip">on-device</span>
+</div>
