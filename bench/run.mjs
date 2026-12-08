@@ -35,7 +35,7 @@ import { scoreRunDir } from './score.mjs';
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const MODELS_DIR = path.join(ROOT, 'bench', '.models');
 const RESULTS = path.join(ROOT, 'bench-results');
-const FIXTURE_VERSION = 'v2';
+const FIXTURE_VERSION = 'v3';
 /** The Jira suite has its own ruler: a change to its fixtures or keys bumps this, not the one above. */
 const JIRA_SUITE_VERSION = 'v3';
 
