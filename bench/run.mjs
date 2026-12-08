@@ -29,6 +29,7 @@ import { fileURLToPath } from 'node:url';
 
 import { judgeRun } from './judge.mjs';
 import { writeReport } from './report.mjs';
+import { compareDirs } from './compare.mjs';
 import { retarget } from './public-data/to-jira.mjs';
 import { scoreRunDir } from './score.mjs';
 
@@ -47,7 +48,15 @@ function options(argv) {
     if (flag === '--only') out.only = value();
     else if (flag === '--repeats') out.repeats = Number(value());
     else if (flag === '--fixture') out.fixture = value();
-    else if (flag === '--suite') {
+    else if (flag === '--seed-start') out.seedStart = Number(value());
+    else if (flag === '--compare') {
+      out.compare = [value(), value()].map((spec) =>
+        spec
+          .split('+')
+          .map((d) => path.resolve(d))
+          .join('+'),
+      );
+    } else if (flag === '--suite') {
       out.suite = value();
       if (out.suite !== 'jira') throw new Error(`no suite called ${out.suite}`);
       out.fixture = 'jira-';
@@ -183,6 +192,7 @@ function runRunner(model, weights, server, jsonl, opts, router) {
     CHIEF_BENCH_SERVER: server,
     CHIEF_BENCH_OUT: jsonl,
     CHIEF_BENCH_REPEATS: String(opts.repeats),
+    CHIEF_BENCH_SEED_START: String(opts.seedStart ?? 0),
     CHIEF_BENCH_TIER: model.tier,
     CHIEF_BENCH_JIRA_DIR: opts.jiraDir,
     ...(opts.fixture ? { CHIEF_BENCH_ONLY: opts.fixture } : {}),
@@ -262,6 +272,11 @@ async function startRouter(opts) {
 
 async function main() {
   const opts = options(process.argv.slice(2));
+
+  if (opts.compare) {
+    console.log(compareDirs(...opts.compare));
+    return;
+  }
 
   if (opts.scoreOnly) {
     await finish(opts.scoreOnly, opts);

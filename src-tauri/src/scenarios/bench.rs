@@ -1633,6 +1633,11 @@ async fn run_the_benchmark() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(3);
     let only = setting("CHIEF_BENCH_ONLY");
+    // Extra runs of a fixture that came out inconclusive must use seeds the first runs did not,
+    // or they would repeat the same answers and prove nothing.
+    let seed_start: u64 = setting("CHIEF_BENCH_SEED_START")
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
     let tier = match setting("CHIEF_BENCH_TIER").as_deref() {
         Some("standard") => Tier::Standard,
         _ => Tier::Light,
@@ -1676,7 +1681,7 @@ async fn run_the_benchmark() {
         }
 
         for repeat in 0..repeats {
-            proxy.seed.store(repeat + 1, Ordering::SeqCst);
+            proxy.seed.store(seed_start + repeat + 1, Ordering::SeqCst);
             proxy.take();
             engine
                 .peak_mb
@@ -1710,7 +1715,7 @@ async fn run_the_benchmark() {
                 "group": group,
                 "source": source,
                 "repeat": repeat,
-                "seed": repeat + 1,
+                "seed": seed_start + repeat + 1,
                 "phase": if first { "cold" } else { "warm" },
                 "routed": played.routed,
                 "answer": answer,

@@ -3,6 +3,8 @@ import { describe, expect, it } from 'vitest';
 import {
   bulletsOf,
   composite,
+  failureTags,
+  fingerprint,
   gatesFor,
   inventedThings,
   isLooping,
@@ -560,5 +562,54 @@ describe('the Jira checks', () => {
     expect(gatesFor([scored('ENG-1 and ENG-2 are open.', key)]).G7.pass).toBe(false);
     // No quiet day in a Jira-only run: that gate has nothing to judge and is left out.
     expect(gatesFor([scored('ENG-1 is open.', key)]).G3).toBeUndefined();
+  });
+});
+
+describe('fingerprint', () => {
+  it('changes when the key changes and not when its fields are reordered', () => {
+    expect(fingerprint('f', { a: 1, b: [1, 2] })).toBe(fingerprint('f', { b: [1, 2], a: 1 }));
+    expect(fingerprint('f', { a: 1 })).not.toBe(fingerprint('f', { a: 2 }));
+    expect(fingerprint('f', { a: 1 })).not.toBe(fingerprint('g', { a: 1 }));
+  });
+});
+
+describe('failureTags', () => {
+  const tags = (r) => failureTags(scoreRun(r), { run: r, key: r.key });
+
+  it('tags nothing for a run that passed', () => {
+    expect(
+      tags(run({ key: { must: ['dentist'] }, shown: 'Dentist', answer: 'Dentist today.' })),
+    ).toEqual([]);
+  });
+  it('calls a miss incomplete, not a hallucination', () => {
+    const t = tags(run({ key: { must: ['dentist'] }, shown: 'Dentist', answer: 'Nothing on.' }));
+    expect(t).toContain('incomplete');
+    expect(t).not.toContain('hallucination');
+  });
+  it('calls an invented time a hallucination', () => {
+    const t = tags(
+      run({ key: { forbid_times: true }, shown: 'Dentist', answer: 'Dentist at 9:30.' }),
+    );
+    expect(t).toContain('hallucination');
+  });
+  it('calls a true brief that the check threw away overcaution', () => {
+    const r = run({
+      key: { must: ['dentist'] },
+      shown: 'Dentist',
+      answer: 'Nothing found.',
+      response: text('Dentist today.'),
+      extra: { check: { fell_back: true, first: ['Dentist'], by_code: false } },
+    });
+    expect(tags(r)).toContain('overcaution');
+  });
+  it('does not call it overcaution when the model really did invent something', () => {
+    const r = run({
+      key: { must: ['dentist'] },
+      shown: 'Dentist',
+      answer: 'Nothing found.',
+      response: text('Dentist at 9:30 with Dr Patel.'),
+      extra: { check: { fell_back: true, first: ['9:30'], by_code: false } },
+    });
+    expect(tags(r)).not.toContain('overcaution');
   });
 });

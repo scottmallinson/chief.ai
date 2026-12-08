@@ -16,6 +16,7 @@ pnpm bench --judge claude-code          # your own `claude -p`; fine for a dry r
 pnpm bench --judge file                 # write judge-requests.json; answer it with judgements.json
 pnpm bench --score-only <folder>        # re-score and re-report a finished run (and fold in ratings.json)
 pnpm bench --machine mac-mini-2014      # say that this is the target machine
+pnpm bench --compare <base> <candidate> # verdict: better, worse, same or inconclusive (see below)
 ```
 
 Weights are downloaded into `bench/.models` (or `CHIEF_BENCH_MODELS_DIR`) and results go to
@@ -62,3 +63,24 @@ labelled, and left out of the score.
 
 Fixtures built from public datasets live in `public-data/`; see its README. They are evaluation
 only and are kept apart from anything that could become training data.
+
+## Reliability, failure reasons and comparing runs
+
+- **Every repeat.** Beside each fixture's pass rate the report records whether it passed on _every_
+  repeat. A fixture that passes four times in five is listed as unstable: a single run could have
+  gone either way. Most fixtures answer identically on every repeat, so the unstable ones are few,
+  and they are the ones that decide whether a change helped.
+- **Why a run failed.** Each failed run carries tags: `error`, `tool`, `tool_call_invalid`,
+  `hallucination`, `incomplete`, `format`, `looping`, `overcaution`. `overcaution` means Chief's
+  answer check threw away a brief in which this scorer finds nothing invented, or the answer only
+  sent the reader to `/items`. It is how a check that blocks true answers is counted.
+- **Fingerprints.** Every fixture result carries a short hash of its id and answer key. `--compare`
+  leaves out any fixture whose hash differs between two runs, because it was measured with a
+  different ruler.
+- **Comparing.** `pnpm bench --compare <base> <candidate>` reads each fixture as pass on every
+  repeat, fail on every repeat, or mixed. One settled pass turning into a settled fail is `worse`
+  at once. `better` needs a fixture that went from settled fail to settled pass and nothing left
+  mixed. Anything involving a mixed fixture is `inconclusive`, and the command prints the extra
+  runs to do. Those use seeds the first runs did not (`--seed-start`), since repeating a seed
+  repeats the answer. Pass both the first run and its extra runs as `first+extra` and mixed
+  fixtures are settled once each side has 12 runs and the pass rates differ by 0.25 or more.
