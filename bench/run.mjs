@@ -110,6 +110,8 @@ function codebase() {
   };
 }
 
+const TARGET_MACHINES = ['cloud-8gb-avx2'];
+
 function machine(label) {
   let cpu = os.cpus()[0]?.model ?? 'unknown';
   if (process.platform === 'darwin') {
@@ -120,10 +122,11 @@ function machine(label) {
     }
   }
   return {
-    // The target is the 2014 Mac mini; anything else is a stand-in, and the
-    // report says so beside every speed number.
+    // The target is the reference machine (an 8 GB, CPU-only laptop, stood in
+    // for by the capped cloud box, see bench/cloud-8gb.sh); anything else is a
+    // stand-in, and the report says so beside every speed number.
     label: label ?? process.env.CHIEF_BENCH_MACHINE ?? 'other',
-    target: (label ?? process.env.CHIEF_BENCH_MACHINE) === 'mac-mini-2014',
+    target: TARGET_MACHINES.includes(label ?? process.env.CHIEF_BENCH_MACHINE),
     cpu,
     logical_cores: os.cpus().length,
     memory_gb: Math.round((os.totalmem() / 1024 ** 3) * 10) / 10,
@@ -214,6 +217,16 @@ function runRunner(model, weights, server, jsonl, opts, router) {
 const ROUTER_PORT = 11436;
 
 /**
+ * ggml loads its CPU backend from the server's own directory or the current
+ * one, so the server has to start where the libraries are (the same reason the
+ * app starts it in `lib`). Without this the server stops with "no backends".
+ */
+function backendDir(server) {
+  const lib = path.join(path.dirname(server), 'lib');
+  return fs.existsSync(lib) ? lib : path.dirname(server);
+}
+
+/**
  * Start the embedding server the experimental router asks. It sits beside the
  * model under test for the whole run, so every model is routed by the same
  * thing. Both flags or neither.
@@ -245,7 +258,7 @@ async function startRouter(opts) {
       '--parallel',
       '1',
     ],
-    { cwd: path.dirname(opts.routerServer), stdio: ['ignore', 'inherit', 'inherit'] },
+    { cwd: backendDir(opts.routerServer), stdio: ['ignore', 'inherit', 'inherit'] },
   );
   for (let waited = 0; waited < 120; waited += 1) {
     if (child.exitCode !== null) throw new Error('the embedding server exited before it was ready');

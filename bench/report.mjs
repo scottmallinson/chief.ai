@@ -106,7 +106,7 @@ function openProblems(env, summary, judged) {
   const out = [];
   if (!env.machine.target) {
     out.push(
-      `**Not the target machine.** This ran on "${env.machine.label}" (${env.machine.cpu}, ${env.machine.logical_cores} cores, ${env.machine.memory_gb} GB), not the 2014 Mac mini. Speed and memory are shown for information, left out of the composite score, and must not be compared with a Mac mini run.`,
+      `**Not the target machine.** This ran on "${env.machine.label}" (${env.machine.cpu}, ${env.machine.logical_cores} cores, ${env.machine.memory_gb} GB), not the reference machine (cloud-8gb-avx2: 8 GB, 4 cores, CPU only, AVX2 only). Speed and memory are shown for information, left out of the composite score, and must not be compared with a reference run.`,
     );
   }
   if (env.models.length < 2)
