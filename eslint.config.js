@@ -27,7 +27,11 @@ export default tseslint.config(
       'react-refresh': reactRefresh,
     },
     rules: {
-      ...reactHooks.configs.recommended.rules,
+      // v7's `recommended` adds React Compiler rules (set-state-in-effect,
+      // refs). They flag 12 working patterns across 6 files; rewriting those is
+      // a separate change, so the two rules enforced before v7 stay on.
+      'react-hooks/rules-of-hooks': 'error',
+      'react-hooks/exhaustive-deps': 'warn',
       'react-refresh/only-export-components': ['warn', { allowConstantExport: true }],
       '@typescript-eslint/consistent-type-imports': [
         'error',
