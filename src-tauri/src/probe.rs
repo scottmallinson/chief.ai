@@ -107,11 +107,16 @@ impl Tier {
     /// chat client, and it is spent on top of the resident model. Bounding it is
     /// the difference between a cache that saves prefill and one that causes the
     /// swapping it was meant to avoid.
+    ///
+    /// 256 and 128, measured on an 8 GB, CPU-only reference machine over the full Jira
+    /// suite (21 questions, twice each way): a 1024 MiB limit let the engine climb to
+    /// 5.4 GB, and 256 held it to 4.66 GB with no slower answers. Chief runs one slot, so
+    /// what the cache holds is mostly prompts it does not come back to.
     #[must_use]
     pub const fn cache_ram_mb(self) -> u32 {
         match self {
-            Self::Standard => 1024,
-            Self::Light => 512,
+            Self::Standard => 256,
+            Self::Light => 128,
         }
     }
 
