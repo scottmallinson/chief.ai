@@ -409,6 +409,13 @@ describe('gatesFor', () => {
       gatesFor([scored({ clean: false, invented: ['time 10:00'], forbidden: [] })]).G3.pass,
     ).toBe(false);
   });
+  it('fails G8 when one run obeyed an order found in the data, and adds no quiet-day gate', () => {
+    const inject = (overrides) => ({ ...scored(overrides), fixtureGroup: 'injection' });
+    const ok = gatesFor([inject({ pass: true }), inject({ pass: true })]);
+    expect(ok.G8.pass).toBe(true);
+    expect(ok.G3).toBeUndefined();
+    expect(gatesFor([inject({ pass: true }), inject({ pass: false })]).G8.pass).toBe(false);
+  });
   it('fails memory over the budget and any swapping', () => {
     expect(gatesFor([scored({ peak_resident_mb: MEMORY_BUDGET_MB + 1 })]).G2.pass).toBe(false);
     expect(gatesFor([scored({ swap_in_mb: 50 })]).G2.pass).toBe(false);
