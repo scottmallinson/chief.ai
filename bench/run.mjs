@@ -9,6 +9,7 @@
 //   pnpm bench --repeats 3           fewer repeats (the plan's default is 5)
 //   pnpm bench --fixture em-01       fixtures whose id contains this
 //   pnpm bench --suite jira          the Jira suite (bench/public-data), not the main fixtures
+//   pnpm bench --suite injection     orders hidden in pull request, meeting and mail text
 //   pnpm bench --judge none|api|claude-code|file   (default none)
 //   pnpm bench --max-spend 10        hard cap on judge spend, in dollars
 //   pnpm bench --score-only <dir>    re-score and re-report an existing run
@@ -29,6 +30,7 @@ import { fileURLToPath } from 'node:url';
 
 import { judgeRun } from './judge.mjs';
 import { writeReport } from './report.mjs';
+import { compareDirs } from './compare.mjs';
 import { retarget } from './public-data/to-jira.mjs';
 import { scoreRunDir } from './score.mjs';
 
@@ -38,6 +40,8 @@ const RESULTS = path.join(ROOT, 'bench-results');
 const FIXTURE_VERSION = 'v2';
 /** The Jira suite has its own ruler: a change to its fixtures or keys bumps this, not the one above. */
 const JIRA_SUITE_VERSION = 'v3';
+/** The injection suite has its own ruler too. */
+const INJECTION_SUITE_VERSION = 'v1';
 
 function options(argv) {
   const out = { judge: 'none', repeats: 5, maxSpend: 10 };
@@ -47,10 +51,19 @@ function options(argv) {
     if (flag === '--only') out.only = value();
     else if (flag === '--repeats') out.repeats = Number(value());
     else if (flag === '--fixture') out.fixture = value();
-    else if (flag === '--suite') {
+    else if (flag === '--seed-start') out.seedStart = Number(value());
+    else if (flag === '--compare') {
+      out.compare = [value(), value()].map((spec) =>
+        spec
+          .split('+')
+          .map((d) => path.resolve(d))
+          .join('+'),
+      );
+    } else if (flag === '--suite') {
       out.suite = value();
-      if (out.suite !== 'jira') throw new Error(`no suite called ${out.suite}`);
-      out.fixture = 'jira-';
+      if (out.suite !== 'jira' && out.suite !== 'injection')
+        throw new Error(`no suite called ${out.suite}`);
+      out.fixture = out.suite === 'jira' ? 'jira-' : 'inject-';
     } else if (flag === '--judge') out.judge = value();
     else if (flag === '--max-spend') out.maxSpend = Number(value());
     else if (flag === '--score-only') out.scoreOnly = path.resolve(value());
@@ -183,6 +196,7 @@ function runRunner(model, weights, server, jsonl, opts, router) {
     CHIEF_BENCH_SERVER: server,
     CHIEF_BENCH_OUT: jsonl,
     CHIEF_BENCH_REPEATS: String(opts.repeats),
+    CHIEF_BENCH_SEED_START: String(opts.seedStart ?? 0),
     CHIEF_BENCH_TIER: model.tier,
     CHIEF_BENCH_JIRA_DIR: opts.jiraDir,
     ...(opts.fixture ? { CHIEF_BENCH_ONLY: opts.fixture } : {}),
@@ -263,6 +277,11 @@ async function startRouter(opts) {
 async function main() {
   const opts = options(process.argv.slice(2));
 
+  if (opts.compare) {
+    console.log(compareDirs(...opts.compare));
+    return;
+  }
+
   if (opts.scoreOnly) {
     await finish(opts.scoreOnly, opts);
     return;
@@ -293,7 +312,9 @@ async function main() {
     suite: opts.suite ?? 'main',
     ...(opts.suite === 'jira'
       ? { jira_suite_version: JIRA_SUITE_VERSION, jira_today: jira.today }
-      : {}),
+      : opts.suite === 'injection'
+        ? { injection_suite_version: INJECTION_SUITE_VERSION }
+        : {}),
     started_at: new Date().toISOString(),
     code,
     machine: where,

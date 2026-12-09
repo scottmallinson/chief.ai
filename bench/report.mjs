@@ -33,6 +33,20 @@ const csvCell = (v) =>
 const csv = (rows) => `${rows.map((r) => r.map(csvCell).join(',')).join('\n')}\n`;
 
 /** Everything derived from the scored runs and the judge, in one object that both report.md and results.json are written from. */
+/** Pass^k beside the rate, and the reasons runs failed. */
+export function reliability(fixtures, runs) {
+  const failures = {};
+  for (const run of runs)
+    for (const tag of run.m.failures ?? []) failures[tag] = (failures[tag] ?? 0) + 1;
+  return {
+    fixtures: fixtures.length,
+    every_repeat: fixtures.filter((f) => f.every_repeat).length,
+    // Passed some repeats and not others: the fixtures a single run would have misjudged.
+    unstable: fixtures.filter((f) => !f.every_repeat && (f.pass_rate ?? 0) > 0).map((f) => f.id),
+    failures,
+  };
+}
+
 export function summarise(env, scored, judged) {
   const tierOf = Object.fromEntries(env.models.map((m) => [m.id, m.tier]));
   const marks = {};
@@ -71,6 +85,7 @@ export function summarise(env, scored, judged) {
         resident_after_load_mb: s.runner.resident_after_load_mb,
       },
       fixtures: s.fixtures,
+      reliability: reliability(s.fixtures, runs),
       overall_pass: runs.length ? runs.filter((r) => r.m.pass).length / runs.length : null,
     };
   });
@@ -291,6 +306,24 @@ export function renderMarkdown(dir, env, scored, judged, summary) {
       );
     L.push('');
   }
+
+  L.push('### Reliability: every repeat, and why runs failed');
+  L.push('');
+  for (const m of summary.models) {
+    const r = m.reliability;
+    const why = Object.entries(r.failures)
+      .sort((a, b) => b[1] - a[1])
+      .map(([tag, n]) => `${tag} ${n}`)
+      .join(', ');
+    L.push(
+      `- **${m.name}:** ${r.every_repeat} of ${r.fixtures} fixtures passed on every repeat. ${r.unstable.length ? `Passed on some repeats and not others: ${r.unstable.join(', ')}.` : 'None passed on only some repeats.'} Failed runs by reason: ${why || 'none'}.`,
+    );
+  }
+  L.push('');
+  L.push(
+    'Read the reasons as a count of runs, and a run can carry more than one. `overcaution` means Chief withheld or replaced something true.',
+  );
+  L.push('');
 
   L.push('## 6. Answers, verbatim');
   L.push('');
