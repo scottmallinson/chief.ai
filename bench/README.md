@@ -16,7 +16,7 @@ pnpm bench --judge api                  # Haiku 5.5 via ANTHROPIC_API_KEY, cappe
 pnpm bench --judge claude-code          # your own `claude -p`; fine for a dry run, not for decisions
 pnpm bench --judge file                 # write judge-requests.json; answer it with judgements.json
 pnpm bench --score-only <folder>        # re-score and re-report a finished run (and fold in ratings.json)
-pnpm bench --machine mac-mini-2014      # say that this is the target machine
+pnpm bench --machine cloud-8gb-avx2    # say that this is the reference machine (see below)
 pnpm bench --compare <base> <candidate> # verdict: better, worse, same or inconclusive (see below)
 ```
 
@@ -48,7 +48,7 @@ Weights are downloaded into `bench/.models` (or `CHIEF_BENCH_MODELS_DIR`) and re
 4. **Human rating**: the same answers, names hidden.
 5. **Ranking** (`stats.mjs`): Bradley-Terry with a bootstrap over fixtures, reported as rank bands.
 
-Speed is only ranked on the target machine (`--machine mac-mini-2014`). Anywhere else it is shown,
+Speed is only ranked on the reference machine (`--machine cloud-8gb-avx2`). Anywhere else it is shown,
 labelled, and left out of the score.
 
 ## Rules that keep it honest
@@ -64,6 +64,24 @@ labelled, and left out of the score.
 
 Fixtures built from public datasets live in `public-data/`; see its README. They are evaluation
 only and are kept apart from anything that could become training data.
+
+## The reference machine
+
+A new benchmark baseline is an 8 GB Windows or Linux laptop with no graphics card, stood in for by a
+Linux cloud box (4 cores) run through `bench/cloud-8gb.sh`:
+
+```bash
+pnpm engine:fetch
+bench/cloud-8gb.sh pnpm bench --only gemma-4-e2b --repeats 5 --machine cloud-8gb-avx2 \
+  --router-server src-tauri/binaries/llama-server-x86_64-unknown-linux-gnu \
+  --router-model <embeddinggemma-2-Q8_0.gguf>
+```
+
+The script caps memory at 8 GB, keeps only the AVX2 CPU backend (a cloud Xeon has AVX-512 that a
+laptop usually lacks, which would flatter every model) and removes the graphics library. The
+numbers are good for comparing one model or build with another, not for promising a speed on any
+particular laptop. What it cannot copy: the Windows scheduler, Defender scanning, a real laptop's
+SSD and power limits, and driver behaviour. Those need the real Windows laptop.
 
 ## Reliability, failure reasons and comparing runs
 

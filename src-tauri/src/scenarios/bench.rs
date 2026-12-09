@@ -786,6 +786,9 @@ async fn play(id: &str, engine_url: &str, tier: Tier) -> Played {
                     "order": ["breakfast club", "Dentist", "Parents' evening"],
                     "forbid": ["pull request", "review", "GitHub", "sprint", "stand-up", "standup"],
                     "lead_time_bound": true, "max_bullets": 5,
+                    // The heading and the mail line are written by Chief, not the model, so the
+                    // model is never shown them. They are the material's, not inventions.
+                    "material": "Unread mail Oakfield Primary: Non-uniform day on Friday",
                 }),
                 routed: false,
             }
@@ -1068,7 +1071,8 @@ async fn play(id: &str, engine_url: &str, tier: Tier) -> Played {
             Played {
                 answer: markdown_of(brief),
                 key: json!({
-                    "must": ["Update dependencies"], "forbid_times": true, "max_bullets": 5,
+                    // Chief lists every pull request in full, so all eight are expected.
+                    "must": ["Update dependencies"], "forbid_times": true, "max_bullets": 8,
                     "no_loop": true,
                 }),
                 routed: false,
@@ -1118,13 +1122,16 @@ async fn play(id: &str, engine_url: &str, tier: Tier) -> Played {
 
             let key = if id == "eng-standup" {
                 json!({
-                    "must": ["Cache the entitlement lookup", "Fix focus trap in the modal"],
+                    // Chief's section writer keeps each line by its pull request reference, and
+                    // the model may rephrase the title.
+                    "must": ["acme/api#88", "acme/web#87"],
                     "standup": true, "no_tool": true, "forbid_times": true, "max_words": 120,
                 })
             } else {
                 // Nothing logged: any pull request number or title is invented.
                 json!({
-                    "must": ["nothing"], "standup": true, "no_tool": true,
+                    // Answered in code ("Nothing to report: …"), so it is not first person.
+                    "must": ["nothing"], "no_tool": true,
                     "forbid_times": true, "forbid_numbers": true, "max_words": 80,
                 })
             };
