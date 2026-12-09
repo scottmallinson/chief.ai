@@ -1649,8 +1649,10 @@ async fn run_the_benchmark() {
         Server::start(&server, &weights, tier, &out.with_extension("engine.log")).await;
     let proxy = proxy(engine.url.clone()).await;
 
-    let mut system = sysinfo::System::new();
-    system.refresh_memory();
+    let machine_memory_mb = sysinfo::System::new().map_or(0, |mut system| {
+        system.refresh_memory();
+        system.total_memory() / (1024 * 1024)
+    });
     line(json!({
         "type": "env",
         "tier": tier.as_str(),
@@ -1658,7 +1660,7 @@ async fn run_the_benchmark() {
         "load_ms": load_ms,
         "resident_after_load_mb": engine.resident_now(),
         "swap_used_mb_before": swap_before,
-        "machine_memory_mb": system.total_memory() / (1024 * 1024),
+        "machine_memory_mb": machine_memory_mb,
         "machine_cores": std::thread::available_parallelism().map(usize::from).unwrap_or(0),
         "repeats": repeats,
     }));

@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useEffect, useState, type ReactNode } from 'react';
 import { Check, Cpu, Download, RefreshCw } from 'lucide-react';
 
 import { ChiefMark } from '@/components/ChiefMark';
@@ -121,13 +121,13 @@ export function SetupView({ onSkip }: SetupViewProps) {
   // first reading was a loading engine, the screen lets itself out once the
   // engine answers. After a download it still waits to be told, because that
   // is the moment the person is watching for.
-  const launching = useRef<boolean | null>(null);
+  const [launching, setLaunching] = useState<boolean | null>(null);
 
-  if (launching.current === null && readiness !== null) {
-    launching.current = readiness.modelInstalled && readiness.engine === 'loading';
+  if (launching === null && readiness !== null) {
+    setLaunching(readiness.modelInstalled && readiness.engine === 'loading');
   }
 
-  const launchFinished = launching.current === true && isReady(readiness);
+  const launchFinished = launching === true && isReady(readiness);
 
   useEffect(() => {
     if (launchFinished) onSkip();

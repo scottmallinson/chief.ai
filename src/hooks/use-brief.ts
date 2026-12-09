@@ -55,7 +55,9 @@ export function useBrief(): UseBrief {
   const [today, setToday] = useState(todayDate);
   const [selected, setSelected] = useState(today);
   const selectedRef = useRef(selected);
-  selectedRef.current = selected;
+  useEffect(() => {
+    selectedRef.current = selected;
+  }, [selected]);
   const [brief, setBrief] = useState<Brief | null>(null);
   const [days, setDays] = useState<BriefDay[]>([]);
   const [status, setStatus] = useState<Status>('loading');
@@ -183,7 +185,9 @@ export function useBrief(): UseBrief {
  */
 function useNewDay(today: string, onNewDay: (now: string) => void) {
   const callback = useRef(onNewDay);
-  callback.current = onNewDay;
+  useEffect(() => {
+    callback.current = onNewDay;
+  }, [onNewDay]);
 
   useEffect(() => {
     const check = () => {

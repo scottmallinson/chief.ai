@@ -17,11 +17,10 @@ export function useWorkLog(): UseWorkLog {
   const [status, setStatus] = useState<Status>('loading');
   const [error, setError] = useState<string | null>(null);
 
-  const load = useCallback(() => {
+  // Reads the log and sets state only when the answer arrives. The screen
+  // starts as 'loading', so the first read has nothing to announce.
+  const fetchLog = useCallback(() => {
     let cancelled = false;
-
-    setStatus('loading');
-    setError(null);
 
     listWorkLogs()
       .then((loaded) => {
@@ -40,7 +39,13 @@ export function useWorkLog(): UseWorkLog {
     };
   }, []);
 
-  useEffect(() => load(), [load]);
+  const load = useCallback(() => {
+    setStatus('loading');
+    setError(null);
+    return fetchLog();
+  }, [fetchLog]);
+
+  useEffect(() => fetchLog(), [fetchLog]);
 
   return { entries, status, error, reload: load };
 }
