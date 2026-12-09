@@ -762,11 +762,17 @@ pub(crate) async fn fetch_calendar(
     let (from, to) = range.window();
     let (events, accounts) = read_outlook(context, &OutlookRead::Events { from, to }).await?;
 
-    Ok(json!({
+    let mut result = json!({
         "events": events,
         "count": events.as_array().map_or(0, Vec::len),
         "accounts": accounts,
-    }))
+    });
+    // The sums are done here, not by the model: overlaps, gaps and time in meetings.
+    let facts = crate::meeting_facts::facts(&events);
+    if !facts.is_empty() {
+        result["facts"] = json!(facts);
+    }
+    Ok(result)
 }
 
 /// Read the user's inbox with their own token.

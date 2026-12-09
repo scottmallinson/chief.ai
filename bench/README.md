@@ -12,6 +12,7 @@ pnpm bench --only qwen3-1.7b            # one model
 pnpm bench --fixture em-12 --repeats 1  # one fixture, quick
 pnpm bench --suite jira                 # the Jira suite (see public-data/README.md), not the main fixtures
 pnpm bench --suite injection            # orders hidden in a pull request title, meeting title and mail subject (gate G8)
+pnpm bench --suite meetings             # clashes, free time and hours in meetings (own fixtures, no gate)
 pnpm bench --judge api                  # Haiku 5.5 via ANTHROPIC_API_KEY, capped by --max-spend (default $10)
 pnpm bench --judge claude-code          # your own `claude -p`; fine for a dry run, not for decisions
 pnpm bench --judge file                 # write judge-requests.json; answer it with judgements.json
