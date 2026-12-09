@@ -139,20 +139,21 @@ impl Machine {
     /// CLAUDE.md records that as where the last two bugs on `main` came from.
     #[must_use]
     pub fn detect() -> Self {
-        let mut system = sysinfo::System::new();
-        system.refresh_memory();
+        // sysinfo 0.40 can fail to start; an unreadable total is 0, which is
+        // what an unsupported platform reported before.
+        let memory_mb = sysinfo::System::new().map_or(0, |mut system| {
+            system.refresh_memory();
+            system.total_memory() / (1024 * 1024)
+        });
 
         // `available_parallelism` counts logical cores, which on anything with
         // hyper-threading is twice the number that decides how fast a prompt is
         // read. Fall back to it only when the physical count is unavailable —
         // over-counting is better than assuming a single core.
         let cores = sysinfo::System::physical_core_count()
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, NonZeroUsize::get));
+            .unwrap_or_else(|_| std::thread::available_parallelism().map_or(1, NonZeroUsize::get));
 
-        Self {
-            memory_mb: system.total_memory() / (1024 * 1024),
-            cores,
-        }
+        Self { memory_mb, cores }
     }
 }
 

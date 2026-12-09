@@ -40,10 +40,7 @@ export function useSetup(): UseSetup {
   const [error, setError] = useState<string | null>(null);
   const listening = useRef<Promise<() => void> | null>(null);
 
-  const recheck = useCallback(() => {
-    setStatus('checking');
-    setError(null);
-
+  const check = useCallback(() => {
     checkReadiness()
       .then((current) => {
         setReadiness(current);
@@ -55,7 +52,14 @@ export function useSetup(): UseSetup {
       });
   }, []);
 
-  useEffect(() => recheck(), [recheck]);
+  const recheck = useCallback(() => {
+    setStatus('checking');
+    setError(null);
+    check();
+  }, [check]);
+
+  // The screen starts as 'checking', so the first check has nothing to announce.
+  useEffect(() => check(), [check]);
 
   // One subscription for the lifetime of the screen; the download itself is
   // started on demand.
