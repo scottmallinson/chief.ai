@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.27.1 (2026-12-09)
+
+### Performance
+
+- **agent:** hold the engine's prompt cache to 256 MB ([28585aa](https://github.com/scottmallinson/chief.ai/commit/28585aa4206c116795c221861617e1d544fbc317))
+
 ## 0.27.0 (2026-11-26)
 
 ### Features
