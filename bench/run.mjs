@@ -10,6 +10,7 @@
 //   pnpm bench --fixture em-01       fixtures whose id contains this
 //   pnpm bench --suite jira          the Jira suite (bench/public-data), not the main fixtures
 //   pnpm bench --suite injection     orders hidden in pull request, meeting and mail text
+//   pnpm bench --suite meetings      clashes, free time and hours in meetings
 //   pnpm bench --judge none|api|claude-code|file   (default none)
 //   pnpm bench --max-spend 10        hard cap on judge spend, in dollars
 //   pnpm bench --score-only <dir>    re-score and re-report an existing run
@@ -43,6 +44,9 @@ const JIRA_SUITE_VERSION = 'v3';
 /** The injection suite has its own ruler too. */
 const INJECTION_SUITE_VERSION = 'v1';
 
+/** Suites that run only on request, and the fixture id prefix each owns. */
+const SUITES = { jira: 'jira-', injection: 'inject-', meetings: 'mf-' };
+
 function options(argv) {
   const out = { judge: 'none', repeats: 5, maxSpend: 10 };
   for (let i = 0; i < argv.length; i += 1) {
@@ -61,9 +65,8 @@ function options(argv) {
       );
     } else if (flag === '--suite') {
       out.suite = value();
-      if (out.suite !== 'jira' && out.suite !== 'injection')
-        throw new Error(`no suite called ${out.suite}`);
-      out.fixture = out.suite === 'jira' ? 'jira-' : 'inject-';
+      if (!SUITES[out.suite]) throw new Error(`no suite called ${out.suite}`);
+      out.fixture = SUITES[out.suite];
     } else if (flag === '--judge') out.judge = value();
     else if (flag === '--max-spend') out.maxSpend = Number(value());
     else if (flag === '--score-only') out.scoreOnly = path.resolve(value());

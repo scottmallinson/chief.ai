@@ -30,6 +30,7 @@ mod items;
 mod journal;
 mod linear;
 mod login;
+mod meeting_facts;
 mod microsoft;
 // OAuth machinery shared by every provider. Part of the crate's library API,
 // the same as `llama` below.
