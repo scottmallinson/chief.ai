@@ -29,17 +29,15 @@ fn clock(time: NaiveDateTime) -> String {
 }
 
 fn length(total: i64) -> String {
-    let hours = |h: i64| {
-        if h == 1 {
-            "1 hour".to_string()
-        } else {
-            format!("{h} hours")
-        }
-    };
+    // The hours are written as a decimal too: given "3 hours 30 minutes" a small model rounds
+    // to "4 hours" about half the time (measured), and it does not round "3.5 hours".
+    let tenths = |m: i64| m % 60 == 30;
     match (total / 60, total % 60) {
         (0, m) => format!("{m} minutes"),
-        (h, 0) => format!("{} ({total} minutes)", hours(h)),
-        (h, m) => format!("{} {m} minutes ({total} minutes)", hours(h)),
+        (1, 0) => format!("1 hour ({total} minutes)"),
+        (h, 0) => format!("{h} hours ({total} minutes)"),
+        (h, m) if tenths(m) => format!("{h}.5 hours ({total} minutes)"),
+        (h, m) => format!("{} hours {m} minutes ({total} minutes)", h),
     }
 }
 
@@ -167,8 +165,8 @@ mod tests {
             event("D", "15:00", "16:00"),
         ]);
         let said = facts(&events).join("\n");
-        assert!(said.contains("3 hours 30 minutes (210 minutes) across 4 meetings"));
-        assert!(said.contains("1 hour 30 minutes (90 minutes) between A and B"));
+        assert!(said.contains("3.5 hours (210 minutes) across 4 meetings"));
+        assert!(said.contains("1.5 hours (90 minutes) between A and B"));
         assert!(said.contains("2 hours (120 minutes) between C and D"));
     }
 
