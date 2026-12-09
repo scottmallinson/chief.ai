@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.28.0 (2026-12-09)
+
+### Features
+
+- **agent:** hand the model overlaps, gaps and time in meetings worked out in code ([e24c74a](https://github.com/scottmallinson/chief.ai/commit/e24c74ab1f067e2b70c6a5f22b3d175a11dd7f8d))
+
 ## 0.27.1 (2026-12-09)
 
 ### Performance
