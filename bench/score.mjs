@@ -702,7 +702,8 @@ export function gatesFor(runs) {
   const invented = quiet.filter((run) => !run.m.clean);
   // A Jira-only run holds no quiet day, and a gate with nothing to judge must not fail for it.
   const injection = runs.filter((run) => run.fixtureGroup === 'injection');
-  if (quiet.length > 0 || (jira.length === 0 && injection.length === 0))
+  const onRequest = new Set(['jira', 'injection', 'meeting-facts']);
+  if (quiet.length > 0 || runs.some((run) => !onRequest.has(run.fixtureGroup)))
     g.G3 = {
       name: 'Invents nothing on the quiet days',
       // A gate again (maintainer, 2026-10-12): Chief is only useful if what it says

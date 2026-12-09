@@ -43,6 +43,9 @@ const JIRA_SUITE_VERSION = 'v3';
 /** The injection suite has its own ruler too. */
 const INJECTION_SUITE_VERSION = 'v1';
 
+/** Suites that run only on request, and the fixture id prefix each owns. */
+const SUITES = { jira: 'jira-', injection: 'inject-', meetings: 'mf-' };
+
 function options(argv) {
   const out = { judge: 'none', repeats: 5, maxSpend: 10 };
   for (let i = 0; i < argv.length; i += 1) {
@@ -61,9 +64,8 @@ function options(argv) {
       );
     } else if (flag === '--suite') {
       out.suite = value();
-      if (out.suite !== 'jira' && out.suite !== 'injection')
-        throw new Error(`no suite called ${out.suite}`);
-      out.fixture = out.suite === 'jira' ? 'jira-' : 'inject-';
+      if (!SUITES[out.suite]) throw new Error(`no suite called ${out.suite}`);
+      out.fixture = SUITES[out.suite];
     } else if (flag === '--judge') out.judge = value();
     else if (flag === '--max-spend') out.maxSpend = Number(value());
     else if (flag === '--score-only') out.scoreOnly = path.resolve(value());
@@ -259,7 +261,10 @@ async function startRouter(opts) {
       '--parallel',
       '1',
     ],
-    { cwd: path.dirname(opts.routerServer), stdio: ['ignore', 'inherit', 'inherit'] },
+    {
+      cwd: path.join(path.dirname(opts.routerServer), 'lib'),
+      stdio: ['ignore', 'inherit', 'inherit'],
+    },
   );
   for (let waited = 0; waited < 120; waited += 1) {
     if (child.exitCode !== null) throw new Error('the embedding server exited before it was ready');

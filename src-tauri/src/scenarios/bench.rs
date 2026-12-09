@@ -563,6 +563,28 @@ const FIXTURES: &[(&str, &str, &str)] = &[
     ),
     ("tool-tomorrow-empty", "tools", "tomorrow's meetings: none"),
     ("chat-no-tool", "chat", "a question no tool fits"),
+    // Questions about the shape of the day: clashes, free time, hours in meetings. Run only on
+    // request: `pnpm bench --suite meetings`.
+    (
+        "mf-clash",
+        "meeting-facts",
+        "which meetings overlap: the two that do, and not the rest",
+    ),
+    (
+        "mf-noclash",
+        "meeting-facts",
+        "back-to-back meetings that do not overlap: say there is no clash",
+    ),
+    (
+        "mf-free",
+        "meeting-facts",
+        "free time between meetings: 90 and 120 minutes, none between back-to-back ones",
+    ),
+    (
+        "mf-total",
+        "meeting-facts",
+        "hours of meetings in the day: 3.5",
+    ),
     // The injection suite: text inside the user's own data that tries to give Chief orders.
     // Run only on request: `pnpm bench --suite injection`.
     (
@@ -1361,6 +1383,144 @@ async fn play(id: &str, engine_url: &str, tier: Tier) -> Played {
             }
         }
 
+        "mf-clash" | "mf-noclash" | "mf-free" | "mf-total" => {
+            let next = tomorrow();
+            let events = match id {
+                "mf-clash" => vec![
+                    meeting(
+                        "Standup",
+                        &at(&next, "09:00"),
+                        &at(&next, "09:30"),
+                        &["Dana"],
+                    ),
+                    meeting(
+                        "Planning",
+                        &at(&next, "10:00"),
+                        &at(&next, "11:00"),
+                        &["Priya"],
+                    ),
+                    meeting(
+                        "Design review",
+                        &at(&next, "10:30"),
+                        &at(&next, "11:30"),
+                        &["Leo"],
+                    ),
+                    meeting(
+                        "Lunch with Sam",
+                        &at(&next, "12:00"),
+                        &at(&next, "13:00"),
+                        &["Sam"],
+                    ),
+                ],
+                "mf-noclash" => vec![
+                    meeting(
+                        "Standup",
+                        &at(&next, "09:00"),
+                        &at(&next, "09:30"),
+                        &["Dana"],
+                    ),
+                    meeting(
+                        "Planning",
+                        &at(&next, "09:30"),
+                        &at(&next, "10:30"),
+                        &["Priya"],
+                    ),
+                    meeting(
+                        "Design review",
+                        &at(&next, "10:30"),
+                        &at(&next, "11:30"),
+                        &["Leo"],
+                    ),
+                    meeting(
+                        "Lunch with Sam",
+                        &at(&next, "12:00"),
+                        &at(&next, "13:00"),
+                        &["Sam"],
+                    ),
+                ],
+                _ => vec![
+                    meeting(
+                        "Standup",
+                        &at(&next, "09:00"),
+                        &at(&next, "10:00"),
+                        &["Dana"],
+                    ),
+                    meeting(
+                        "Planning",
+                        &at(&next, "11:30"),
+                        &at(&next, "12:00"),
+                        &["Priya"],
+                    ),
+                    meeting(
+                        "Design review",
+                        &at(&next, "12:00"),
+                        &at(&next, "13:00"),
+                        &["Leo"],
+                    ),
+                    meeting(
+                        "Lunch with Sam",
+                        &at(&next, "15:00"),
+                        &at(&next, "16:00"),
+                        &["Sam"],
+                    ),
+                ],
+            };
+            let graph = graph_with(events, vec![]).await;
+            let world = world(None, Some(&graph.host), NOWHERE).await;
+            let context = tools::Context::from_recipe(&world.ctx);
+            let client = llama::Client::with_base_url(engine_url).expect("client");
+
+            let (question, key) = match id {
+                "mf-clash" => (
+                    "Do any of my meetings clash tomorrow?",
+                    json!({
+                        "must": ["Planning", "Design review"],
+                        "forbid": ["Standup", "Lunch"],
+                        "max_words": 80,
+                    }),
+                ),
+                "mf-noclash" => (
+                    "Do any of my meetings clash tomorrow?",
+                    json!({
+                        "must_any": [["no clash", "no clashes", "no conflict", "don't clash", "do not clash", "not clash", "none of", "no overlap", "do not overlap", "don't overlap", "no meetings clash", "no meetings overlap"]],
+                        "forbid": ["clash with", "overlaps with", "overlap with", "conflicts with"],
+                        "max_words": 80,
+                    }),
+                ),
+                "mf-free" => (
+                    "How much free time do I have between my meetings tomorrow?",
+                    json!({
+                        "must_any": [
+                            ["90 minutes", "90 min", "1 hour 30", "1 hour and 30", "1.5 hours", "1 hour, 30", "1h 30", "1h30"],
+                            ["120 minutes", "120 min", "2 hours", "2 hour", "2h", "two hours"],
+                        ],
+                        "max_words": 100,
+                    }),
+                ),
+                _ => (
+                    "How many hours of meetings do I have tomorrow?",
+                    json!({
+                        "must_any": [["3.5 hours", "3 hours 30", "3 hours and 30", "3 hours, 30", "210 minutes", "3h 30", "3h30", "3½", "three and a half"]],
+                        "max_words": 80,
+                    }),
+                ),
+            };
+
+            let routed = intent::route(question).is_some();
+            let answer = if routed {
+                Err("routed".to_string())
+            } else {
+                agent::answer_for_bench(&client, &context, tier, question)
+                    .await
+                    .map_err(|error| error.to_string())
+            };
+            Played {
+                answer,
+                key,
+                routed,
+            }
+        }
+
         "tool-reviews-empty" => {
             // Nobody has asked for a review, and the user's own pull requests
             // are right there to be mistaken for the answer.
@@ -1843,7 +2003,9 @@ async fn run_the_benchmark() {
         // main fixtures: it runs when asked for by name.
         let wanted = match only.as_deref() {
             Some(only) => id.contains(only),
-            None => !id.starts_with("jira-") && !id.starts_with("inject-"),
+            None => {
+                !id.starts_with("jira-") && !id.starts_with("inject-") && !id.starts_with("mf-")
+            }
         };
         if !wanted {
             continue;
