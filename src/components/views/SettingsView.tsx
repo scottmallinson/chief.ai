@@ -420,9 +420,23 @@ function Corpus() {
     }
   }, []);
 
+  // The first read sets state only when the answer arrives, not inside the
+  // effect body; `load` is for the button.
   useEffect(() => {
-    void load();
-  }, [load]);
+    let live = true;
+    corpusLocation()
+      .then((found) => {
+        if (!live) return;
+        setLocation(found);
+        setProblem(null);
+      })
+      .catch((error: unknown) => {
+        if (live) setProblem(error instanceof Error ? error.message : String(error));
+      });
+    return () => {
+      live = false;
+    };
+  }, []);
 
   return (
     <SettingsSection
@@ -739,8 +753,19 @@ function GraphicsCard() {
   }, []);
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    let live = true;
+    gpuStatus()
+      .then((current) => {
+        // Anything that is not the shape asked for is no answer at all.
+        if (live) setStatus(typeof current?.useGpu === 'boolean' ? current : null);
+      })
+      .catch((error: unknown) => {
+        if (live) setProblem(error instanceof Error ? error.message : String(error));
+      });
+    return () => {
+      live = false;
+    };
+  }, []);
 
   const choose = async (enabled: boolean | null) => {
     setSaving(true);
@@ -830,8 +855,18 @@ function ThisMachine() {
   }, []);
 
   useEffect(() => {
-    void load(false);
-  }, [load]);
+    let live = true;
+    runDoctor(false)
+      .then((found) => {
+        if (live) setReport(found);
+      })
+      .catch((error: unknown) => {
+        if (live) setProblem(error instanceof Error ? error.message : String(error));
+      });
+    return () => {
+      live = false;
+    };
+  }, []);
 
   const measurement = report?.measurement ?? null;
 
