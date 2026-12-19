@@ -918,6 +918,17 @@ async fn routed(
         .content;
     let route = router::route(router_client, question).await.ok()??;
 
+    // A source nobody has connected cannot be read, and no model can say more
+    // than the code already knows. Without this the question fell to the tool
+    // loop, which has no tool for the source and answered "no meetings".
+    if let Some(said) = tools::not_connected_for(&context.pool, route).await {
+        return Some(Routed {
+            material: String::new(),
+            provenance: "Nothing was read: that service is not connected.".to_string(),
+            nothing: Some(said),
+        });
+    }
+
     // Merged pull requests belong to a period, and the router can place a
     // question by meaning but cannot read "past month" out of it. Read here
     // with no period they were the latest few, cut to a token budget. The
@@ -3041,6 +3052,44 @@ mod orchestration_tests {
         .expect("routed");
 
         assert_eq!(read.nothing, None);
+    }
+
+    /// The embedding server's reply that places a question on the calendar.
+    fn places_on_calendar() -> String {
+        let mut reply: Value = serde_json::from_str(&places_on_github()).expect("json");
+        reply["data"][0]["embedding"] = json!([0.1, 0.9, 0.1, 0.1]);
+        reply.to_string()
+    }
+
+    /// With no Outlook the calendar tool is not offered, and a model left with
+    /// the overview alone answered "no meetings". The code knows better, and
+    /// says so before any model is started.
+    ///
+    /// Proved by removing the check in `routed`: the read fails and the
+    /// question falls through to the tool loop, so `read` is `None`.
+    #[tokio::test]
+    async fn a_calendar_question_with_no_outlook_is_answered_in_code() {
+        let (router_host, _router) = serve(vec![("HTTP/1.1 200 OK", places_on_calendar())]);
+        let router_client = Client::with_base_url(&router_host).expect("loopback");
+        // GitHub is connected; Outlook is not.
+        let context = context_connected_to("127.0.0.1:1").await;
+
+        let read = routed(
+            &[turn(Role::User, "What meetings do I have tomorrow?")],
+            &context,
+            &router_client,
+            |_| {},
+        )
+        .await
+        .expect("a calendar question must be answered, not handed to the model");
+
+        let said = read.nothing.expect("answered without a model");
+        assert!(said.contains("Outlook is not connected"), "{said}");
+        assert!(said.contains("Settings"), "{said}");
+        assert!(
+            !said.chars().any(|c| c.is_ascii_digit()),
+            "no times: {said}"
+        );
     }
 
     #[tokio::test]
