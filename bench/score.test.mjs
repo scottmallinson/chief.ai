@@ -220,6 +220,16 @@ describe('scoreRun', () => {
     expect(m.clean).toBe(true);
   });
 
+  it('does not hold an answer Chief wrote itself, with no model asked, to a prompt', () => {
+    const said = 'Outlook is not connected. Connecting it in Settings would fix that.';
+    const m = scoreRun({ ...run({ answer: said, key: { must: ['connect'] } }), exchanges: [] });
+    expect(m.invented).toEqual([]);
+    expect(m.clean).toBe(true);
+
+    // The same words from a model that was asked are still checked.
+    expect(scoreRun(run({ answer: said, key: { must: ['connect'] } })).invented).not.toEqual([]);
+  });
+
   it('still checks a brief written in code against what must not appear', () => {
     const m = scoreRun(
       run({
