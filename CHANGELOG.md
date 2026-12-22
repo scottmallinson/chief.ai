@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.28.1 (2026-12-22)
+
+### Fixes
+
+- **agent:** say a service is not connected in code when a routed question names it ([1f7ec7f](https://github.com/scottmallinson/chief.ai/commit/1f7ec7f25b9da639f8f2c4ef13e0eecec5f35a1d))
+
 ## 0.28.0 (2026-12-09)
 
 ### Features
