@@ -333,6 +333,42 @@ fn offer_for(github: bool, microsoft: bool) -> Offer {
     }
 }
 
+/// What to say when a question routed to `route` names a service nobody has
+/// connected, or `None` when it is connected (or cannot be told).
+///
+/// The router places a question by meaning and the read that follows fails with
+/// "not connected". Handing that to the model was the bug: with no Outlook the
+/// calendar tool is not offered, the only tool left is the work overview, and
+/// the model answered "no meetings" from an overview that never looked. The
+/// answer is known before any model runs, so it is written here.
+///
+/// A subscribed calendar address counts as a calendar, because the overview
+/// reads it. A failed lookup of accounts says nothing, as in [`catalog_for`].
+pub async fn not_connected_for(pool: &SqlitePool, route: crate::router::Route) -> Option<String> {
+    use crate::router::Route;
+
+    let (services, name, what): (&[&str], &str, &str) = match route {
+        Route::Github(_) => (&[integrations::GITHUB], "GitHub", "pull requests"),
+        Route::Calendar(_) => (
+            &[integrations::MICROSOFT, integrations::CALENDAR],
+            "Outlook",
+            "calendar",
+        ),
+        Route::Mail => (&[integrations::MICROSOFT], "Outlook", "mail"),
+    };
+
+    for service in services {
+        match integrations::accounts(pool, service).await {
+            Ok(accounts) if accounts.is_empty() => {}
+            _ => return None,
+        }
+    }
+
+    Some(format!(
+        "{name} is not connected, so I can't see your {what}. Connecting it in Settings would fix that."
+    ))
+}
+
 /// The read that answers a question routed to `route`, with what it is called
 /// in the material the model is shown.
 ///
@@ -1711,5 +1747,84 @@ mod tests {
         let both = catalog_for(&pool).await;
         assert_eq!(both.tools.len(), catalog().len());
         assert!(both.not_connected.is_none());
+    }
+
+    async fn connect_service(pool: &SqlitePool, service: &'static str) {
+        integrations::save(
+            pool,
+            integrations::NewAccount {
+                service,
+                account_key: "someone",
+                identity: Some("someone"),
+                credential_kind: integrations::OAUTH,
+                access_token: "token",
+                refresh_token: None,
+                expires_at: None,
+                scopes: None,
+                client_id: None,
+                client_secret: None,
+            },
+        )
+        .await
+        .expect("should store a credential");
+    }
+
+    #[tokio::test]
+    async fn says_in_code_which_routed_service_is_not_connected() {
+        use crate::router::{CalendarRange, GithubView, Route};
+
+        let pool = migrated_pool().await;
+
+        for (route, name, what) in [
+            (
+                Route::Calendar(CalendarRange::Tomorrow),
+                "Outlook",
+                "calendar",
+            ),
+            (Route::Mail, "Outlook", "mail"),
+            (Route::Github(GithubView::Open), "GitHub", "pull requests"),
+        ] {
+            let said = not_connected_for(&pool, route)
+                .await
+                .expect("nothing is connected, so it should say so");
+            assert!(said.contains(name) && said.contains(what), "{said}");
+            assert!(
+                said.contains("not connected") && said.contains("Settings"),
+                "{said}"
+            );
+        }
+
+        connect_service(&pool, integrations::MICROSOFT).await;
+        assert_eq!(
+            not_connected_for(&pool, Route::Mail).await,
+            None,
+            "Outlook is connected now"
+        );
+        assert_eq!(
+            not_connected_for(&pool, Route::Calendar(CalendarRange::Week)).await,
+            None
+        );
+        assert!(
+            not_connected_for(&pool, Route::Github(GithubView::Open))
+                .await
+                .is_some(),
+            "GitHub still is not"
+        );
+    }
+
+    /// The work overview reads a subscribed calendar, so a person with only an
+    /// address pasted in has a calendar and must not be told they have none.
+    #[tokio::test]
+    async fn a_subscribed_calendar_counts_as_a_calendar_but_not_as_mail() {
+        use crate::router::{CalendarRange, Route};
+
+        let pool = migrated_pool().await;
+        connect_service(&pool, integrations::CALENDAR).await;
+
+        assert_eq!(
+            not_connected_for(&pool, Route::Calendar(CalendarRange::Today)).await,
+            None
+        );
+        assert!(not_connected_for(&pool, Route::Mail).await.is_some());
     }
 }

@@ -416,7 +416,9 @@ export function scoreRun(run) {
   // Free chat has no material to invent against, and its [Placeholders] are not names.
   // A brief Chief wrote from the material itself, with no model asked, has no
   // prompt to compare against and nothing in it that was not found.
-  const byCode = Boolean(run.check?.by_code);
+  // An answer with no request to the model behind it was written by Chief itself ("Outlook is not
+  // connected", "Nothing found"): there is no prompt for it to have invented a name against.
+  const byCode = Boolean(run.check?.by_code) || (ok && exchanges.length === 0);
   const invented =
     ok && run.group !== 'chat' && !byCode
       ? inventedThings(answer.replace(/\[[^\]]*\]/g, ''), shown)
