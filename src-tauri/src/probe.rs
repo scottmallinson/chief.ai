@@ -380,7 +380,7 @@ pub struct Measurement {
     /// sensibly be about.** Cold, 2,000 tokens at the 18–34 tokens a second a
     /// CPU manages is 60 to 110 seconds — two orders of magnitude off. Warm,
     /// only the part of the prompt that changed is read, which is what
-    /// `--cache-reuse` and the stable-parts-first assembly exist for. The gap
+    /// `--swa-full` and the stable-parts-first assembly exist for. The gap
     /// between the two is what those two things are worth on this machine.
     ///
     /// `None` for a measurement taken before this field existed, which is why
@@ -435,7 +435,7 @@ pub async fn measure(client: &llama::Client, model: &str) -> Result<Measurement,
     // The same prompt again, against the prefix the first pass left behind.
     // Asking twice is what makes the warm figure exist at all: there is no way
     // to observe a cache hit except by producing one, and the two together are
-    // what `--cache-reuse` is worth on this machine. It costs a second answer
+    // what `--swa-full` is worth on this machine. It costs a second answer
     // of at most `MEASURE_TOKENS`, which is the price of the only number the
     // specification's target could sensibly have meant.
     let warm = time_one(client, &request).await.ok();
