@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.28.3 (2026-12-25)
+
+### Performance
+
+- **agent:** reuse prompts and guess repeated words in the engine ([8f3ceb8](https://github.com/scottmallinson/chief.ai/commit/8f3ceb8eaf54b68d34f4aefbc3d634a5e9629cef))
+
 ## 0.28.2 (2026-12-25)
 
 ### Fixes
