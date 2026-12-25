@@ -94,10 +94,17 @@ described, write plainly.
 
 /// [`run_once`], unless the user has not turned drafting on, in which case it
 /// reads nothing and asks nothing: no request to GitHub, none to the engine.
-pub async fn run_if_enabled(
+///
+/// `wake` starts the engine, and is called only when there is a draft to write.
+pub async fn run_if_enabled<F, Fut, Held>(
     context: &recipe::Context,
     attention: &crate::agent::Attention,
-) -> Result<Option<proposed::Proposal>, Error> {
+    wake: F,
+) -> Result<Option<proposed::Proposal>, Error>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Held>,
+{
     if !enabled(&context.pool)
         .await
         .map_err(crate::db::Error::from)?
@@ -105,7 +112,7 @@ pub async fn run_if_enabled(
         return Ok(None);
     }
 
-    run_once(context, attention).await
+    run_once(context, attention, wake).await
 }
 
 /// Whether the box in Settings is ticked.
@@ -141,10 +148,15 @@ pub async fn set_review_nudges<R: tauri::Runtime>(
 /// waits behind it. Nine passes is half a day, and these are not urgent.
 ///
 /// Returns the proposal if one was drafted.
-pub async fn run_once(
+pub async fn run_once<F, Fut, Held>(
     context: &recipe::Context,
     attention: &crate::agent::Attention,
-) -> Result<Option<proposed::Proposal>, Error> {
+    wake: F,
+) -> Result<Option<proposed::Proposal>, Error>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Held>,
+{
     for account in recipe::github_accounts(context).await {
         // The user's question outranks a draft nobody has asked for yet.
         if attention.is_engaged() {
@@ -168,6 +180,7 @@ pub async fn run_once(
                 continue;
             }
 
+            let _held = wake().await;
             return Ok(Some(draft(context, account, pull_request).await?));
         }
     }
@@ -880,7 +893,7 @@ mod passes {
         let (engine_host, _engine) = serve(vec![("HTTP/1.1 200 OK", DRAFTED.to_string())]);
         let (context, _scratch) = context_for(&github_host, &engine_host, "draft").await;
 
-        let proposal = run_once(&context, &Attention::default())
+        let proposal = run_once(&context, &Attention::default(), || async {})
             .await
             .expect("should run")
             .expect("should have drafted one");
@@ -900,7 +913,7 @@ mod passes {
         let (engine_host, _engine) = serve(vec![("HTTP/1.1 200 OK", DRAFTED.to_string())]);
         let (context, _scratch) = context_for(&github_host, &engine_host, "network").await;
 
-        run_once(&context, &Attention::default())
+        run_once(&context, &Attention::default(), || async {})
             .await
             .expect("should run");
 
@@ -940,7 +953,7 @@ mod passes {
         let (engine_host, engine) = serve(vec![("HTTP/1.1 200 OK", DRAFTED.to_string())]);
         let (context, _scratch) = context_for(&github_host, &engine_host, "onlyone").await;
 
-        run_once(&context, &Attention::default())
+        run_once(&context, &Attention::default(), || async {})
             .await
             .expect("should run");
 
@@ -961,7 +974,7 @@ mod passes {
         let (engine_host, engine) = serve(vec![("HTTP/1.1 200 OK", DRAFTED.to_string())]);
         let (context, _scratch) = context_for(&github_host, &engine_host, "default-off").await;
 
-        let proposal = run_if_enabled(&context, &Attention::default())
+        let proposal = run_if_enabled(&context, &Attention::default(), || async {})
             .await
             .expect("should run");
 
@@ -982,6 +995,30 @@ mod passes {
         );
     }
 
+    /// The model is about four gigabytes. A pass that finds nothing to say must
+    /// not load it to find that out, and most passes find nothing.
+    #[tokio::test]
+    async fn the_engine_is_started_only_when_there_is_a_draft_to_write() {
+        for (days, name, expected) in [(0, "nothing-stale", 0), (11, "one-stale", 1)] {
+            let (github_host, _github) = serve(vec![("HTTP/1.1 200 OK", open_prs(days))]);
+            let (engine_host, _engine) = serve(vec![("HTTP/1.1 200 OK", DRAFTED.to_string())]);
+            let (context, _scratch) = context_for(&github_host, &engine_host, name).await;
+            let woken = std::sync::atomic::AtomicUsize::new(0);
+
+            run_once(&context, &Attention::default(), || async {
+                woken.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            })
+            .await
+            .expect("should run");
+
+            assert_eq!(
+                woken.load(std::sync::atomic::Ordering::SeqCst),
+                expected,
+                "{name}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn drafts_once_the_user_has_turned_it_on() {
         let (github_host, _github) = serve(vec![("HTTP/1.1 200 OK", open_prs(11))]);
@@ -991,7 +1028,7 @@ mod passes {
             .await
             .expect("store");
 
-        let proposal = run_if_enabled(&context, &Attention::default())
+        let proposal = run_if_enabled(&context, &Attention::default(), || async {})
             .await
             .expect("should run");
 
@@ -1034,7 +1071,9 @@ mod passes {
         let attention = Attention::default();
         let _waiting = attention.begin();
 
-        let drafted = run_once(&context, &attention).await.expect("should run");
+        let drafted = run_once(&context, &attention, || async {})
+            .await
+            .expect("should run");
 
         assert!(
             drafted.is_none(),
@@ -1053,10 +1092,10 @@ mod passes {
         let (engine_host, engine) = serve(vec![("HTTP/1.1 200 OK", DRAFTED.to_string())]);
         let (context, _scratch) = context_for(&github_host, &engine_host, "twice").await;
 
-        run_once(&context, &Attention::default())
+        run_once(&context, &Attention::default(), || async {})
             .await
             .expect("first");
-        let second = run_once(&context, &Attention::default())
+        let second = run_once(&context, &Attention::default(), || async {})
             .await
             .expect("second");
 
@@ -1077,7 +1116,7 @@ mod passes {
         )]);
         let (context, _scratch) = context_for(&github_host, &engine_host, "enginefail").await;
 
-        run_once(&context, &Attention::default())
+        run_once(&context, &Attention::default(), || async {})
             .await
             .expect_err("the engine refused");
 
@@ -1165,7 +1204,7 @@ mod passes {
         let (engine_host, engine) = serve(Vec::<(&str, &str)>::new());
         let (context, _scratch) = context_for(&github_host, &engine_host, "fresh").await;
 
-        let drafted = run_once(&context, &Attention::default())
+        let drafted = run_once(&context, &Attention::default(), || async {})
             .await
             .expect("run");
 
@@ -1185,7 +1224,7 @@ mod passes {
         )
         .await;
 
-        run_once(&context, &Attention::default())
+        run_once(&context, &Attention::default(), || async {})
             .await
             .expect("run");
 
@@ -1302,7 +1341,7 @@ mod passes {
         let (engine_host, _engine) = serve(vec![("HTTP/1.1 200 OK", INVENTED.to_string())]);
         let (context, _scratch) = context_for(&github_host, &engine_host, "invented").await;
 
-        let error = run_once(&context, &Attention::default())
+        let error = run_once(&context, &Attention::default(), || async {})
             .await
             .expect_err("a draft naming Marcus is not kept");
 
@@ -1341,7 +1380,7 @@ mod passes {
         )
         .await;
 
-        run_once(&context, &Attention::default())
+        run_once(&context, &Attention::default(), || async {})
             .await
             .expect("run");
 
@@ -1373,7 +1412,7 @@ mod passes {
             }
         }
 
-        run_once(&context, &Attention::default())
+        run_once(&context, &Attention::default(), || async {})
             .await
             .expect("run");
 
@@ -1416,7 +1455,7 @@ mod passes {
         .expect("insert")
         .expect("new");
 
-        let proposal = run_once(&context, &Attention::default())
+        let proposal = run_once(&context, &Attention::default(), || async {})
             .await
             .expect("run")
             .expect("a draft");
@@ -1463,7 +1502,7 @@ mod passes {
         .expect("insert")
         .expect("new");
 
-        let error = run_once(&context, &Attention::default())
+        let error = run_once(&context, &Attention::default(), || async {})
             .await
             .expect_err("a name found only in an example is not a grounded name");
 
@@ -1489,7 +1528,7 @@ mod passes {
             .await
             .expect("forget everything");
 
-        let proposal = run_once(&context, &Attention::default())
+        let proposal = run_once(&context, &Attention::default(), || async {})
             .await
             .expect("run")
             .expect("a template is still a draft");
