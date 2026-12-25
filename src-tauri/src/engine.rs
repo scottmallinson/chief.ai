@@ -339,6 +339,27 @@ pub(crate) fn arguments(weights: &Path, port: u16, tier: Tier) -> Vec<OsString> 
         // pause and a wait.
         OsString::from("--cache-reuse"),
         OsString::from(CACHE_REUSE_CHUNK.to_string()),
+        // Gemma keeps most of its layers' memory for a sliding window of recent
+        // text only, and with the window at its default size llama.cpp cannot
+        // reuse part of a prompt at all: it logs `cache_reuse is not supported
+        // by this context` and reads every prompt from the start. Keeping the
+        // whole window costs about 100 MB and gives the flag above its effect.
+        OsString::from("--swa-full"),
+        // Most of what Chief asks for repeats what it just handed over: a title,
+        // a key, a time. This guesses the next few tokens from the last place
+        // the same words appeared and has the model check the guess in one step,
+        // which is far quicker than writing each one. The model still decides
+        // every token, and there is nothing extra to download or hold.
+        //
+        // Sixteen, not the default of 48: a wrong guess is paid for in full, and
+        // where the model rewords the lines rather than copying them the default
+        // was slower than not guessing.
+        OsString::from("--spec-type"),
+        OsString::from("ngram-simple"),
+        OsString::from("--spec-ngram-simple-size-n"),
+        OsString::from("8"),
+        OsString::from("--spec-ngram-simple-size-m"),
+        OsString::from("16"),
         // One slot, because Chief asks one question at a time.
         //
         // llama.cpp defaults to four, and hands each request whichever slot is
@@ -1221,6 +1242,13 @@ mod tests {
             .parse()
             .expect("the reuse chunk should be a number");
         assert!(chunk > 0, "a chunk of zero leaves reuse switched off");
+
+        // The engine drops the flag above, with a line in its log and nothing
+        // else, for a model with a sliding window unless the window is kept whole.
+        assert!(
+            rendered.iter().any(|argument| argument == "--swa-full"),
+            "without a full window the engine ignores --cache-reuse"
+        );
     }
 
     #[test]
