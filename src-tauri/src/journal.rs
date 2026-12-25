@@ -20,7 +20,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{DateTime, Datelike, Utc};
+use chrono::{DateTime, Utc};
 use sqlx::SqlitePool;
 
 use crate::agent::Attention;
@@ -198,10 +198,39 @@ pub async fn roll_up(context: &Context, before: &str) -> Result<Vec<String>, Err
             break;
         }
 
-        context
-            .corpus
-            .write(&format!("{FOLDER}/{month}.md"), &render(month, &lines))
-            .await?;
+        let path = format!("{FOLDER}/{month}.md");
+        let key = format!("journal.{month}");
+        let rendered = render(month, &lines);
+        let on_disk = context.corpus.read(&path).await.ok();
+
+        if on_disk.as_deref() == Some(rendered.as_str()) {
+            continue;
+        }
+
+        // The folder is the user's, and so is a file in it they have changed.
+        // What Chief wrote last is remembered so the two can be told apart: a
+        // file that is neither that nor missing has somebody's own words in it.
+        if let Some(on_disk) = &on_disk {
+            let ours = crate::settings::get(&context.pool, &key)
+                .await
+                .map_err(crate::db::Error::from)?;
+
+            // A file from before this was remembered is Chief's if the month has
+            // only grown since, which is what a month half rolled up does.
+            let is_ours = match &ours {
+                Some(ours) => *ours == fingerprint(on_disk),
+                None => rendered.starts_with(on_disk.as_str()),
+            };
+
+            if !is_ours {
+                continue;
+            }
+        }
+
+        context.corpus.write(&path, &rendered).await?;
+        crate::settings::set(&context.pool, &key, &fingerprint(&rendered))
+            .await
+            .map_err(crate::db::Error::from)?;
 
         written.push(month.to_string());
     }
@@ -209,15 +238,40 @@ pub async fn roll_up(context: &Context, before: &str) -> Result<Vec<String>, Err
     Ok(written)
 }
 
+fn fingerprint(text: &str) -> String {
+    use sha2::{Digest, Sha256};
+
+    Sha256::digest(text.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// When the last roll-up was, as a UTC date.
+const ROLLED_UP_ON: &str = "journal.rolled_up_on";
+
 /// Roll up everything older than thirty days.
 pub async fn run_once(context: &Context) -> Result<Vec<String>, Error> {
     let before = Utc::now() - chrono::Duration::days(RETAIN_DAYS);
 
-    roll_up(
+    let written = roll_up(
         context,
         &before.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string(),
     )
-    .await
+    .await?;
+
+    // Not if it stood aside part-way: what is left is still owed today.
+    if !context.attention.is_engaged() {
+        crate::settings::set(
+            &context.pool,
+            ROLLED_UP_ON,
+            &Utc::now().format("%Y-%m-%d").to_string(),
+        )
+        .await
+        .map_err(crate::db::Error::from)?;
+    }
+
+    Ok(written)
 }
 
 /// Whether a roll-up is worth doing today.
@@ -225,17 +279,16 @@ pub async fn run_once(context: &Context) -> Result<Vec<String>, Error> {
 /// Once a day, on the same reasoning as `brief_if_the_day_has_none`: the
 /// question "has today had one" is naturally correct across a suspend, a time
 /// zone change and a machine that was switched off, where an interval has to
-/// account for all three and gets it wrong. The marker is the newest month
-/// file's own modification time, so nothing new has to be stored.
-pub async fn due(corpus: &Corpus, now: DateTime<Utc>) -> bool {
-    let month = format!("{FOLDER}/{:04}-{:02}.md", now.year(), now.month());
-
-    let Some(at) = corpus.modified_at(&month).await else {
-        return true;
-    };
-
-    // `is_none_or` is 1.82 and the MSRV here is 1.77.2.
-    at.get(..10)
+/// account for all three and gets it wrong.
+///
+/// The day is written down rather than read off a file. It used to be the date
+/// on this month's file, and this month has no file until its first days are
+/// thirty days old, so the answer was yes on every pass of nearly every day.
+pub async fn due(pool: &SqlitePool, now: DateTime<Utc>) -> bool {
+    crate::settings::get(pool, ROLLED_UP_ON)
+        .await
+        .ok()
+        .flatten()
         .map_or(true, |day| day != now.format("%Y-%m-%d").to_string())
 }
 
@@ -514,5 +567,42 @@ mod tests {
         for odd in ["2026-13", "2026-00", "not-a-month", "2026"] {
             assert_eq!(name_of(odd), odd);
         }
+    }
+
+    /// The daemon asks on every pass, thirty minutes apart. It used to be told
+    /// yes each time, because the file it dated the last roll-up by could not
+    /// exist yet, and every month was written again all day long.
+    #[tokio::test]
+    async fn a_day_that_has_had_its_roll_up_is_not_due_another() {
+        let (context, _scratch) = context("due").await;
+        log(&context, "2026-06-01T09:00:00.000Z", "one", "merged").await;
+
+        assert!(due(&context.pool, Utc::now()).await);
+        run_once(&context).await.expect("should roll up");
+
+        assert!(!due(&context.pool, Utc::now()).await, "today has had one");
+        assert!(due(&context.pool, Utc::now() + chrono::Duration::days(1)).await);
+    }
+
+    /// The folder's own README says the journal is how the days went, so people
+    /// will write in it. Chief must not write over them.
+    #[tokio::test]
+    async fn a_month_the_user_has_written_in_is_left_as_they_left_it() {
+        let (context, scratch) = context("edited").await;
+        let until = "2026-08-01T00:00:00.000Z";
+        log(&context, "2026-06-01T09:00:00.000Z", "one", "merged").await;
+        roll_up(&context, until).await.expect("should roll up");
+
+        // Chief's own file still takes what the month gains.
+        log(&context, "2026-06-09T09:00:00.000Z", "two", "merged").await;
+        roll_up(&context, until).await.expect("should roll up");
+        assert!(journal(&scratch, "2026-06").contains("two"));
+
+        let edited = format!("{}\nThe week we lost Sam.\n", journal(&scratch, "2026-06"));
+        std::fs::write(scratch.root.join("journal/2026-06.md"), &edited).expect("an edit");
+        log(&context, "2026-06-20T09:00:00.000Z", "three", "merged").await;
+        roll_up(&context, until).await.expect("should roll up");
+
+        assert_eq!(journal(&scratch, "2026-06"), edited);
     }
 }

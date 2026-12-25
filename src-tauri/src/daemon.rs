@@ -400,7 +400,7 @@ async fn roll_up_old_work<R: Runtime>(app: &AppHandle<R>) {
         attention: app.state::<Attention>().inner().clone(),
     };
 
-    if !journal::due(&journal.corpus, chrono::Utc::now()).await {
+    if !journal::due(&journal.pool, chrono::Utc::now()).await {
         return;
     }
 
