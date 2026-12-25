@@ -750,10 +750,13 @@ pastes the address their provider already publishes.
 - **`ical.rs` is pure**, which is where the mistakes are. Line folding, escaped text, `TZID` against
   the file's own `VTIMEZONE`, all-day dates, cancellations and `RRULE` expansion are all tested
   without a server.
-- **What it does not support is written down at the top of the module** and should stay that way:
-  `BYSETPOS`, `BYMONTHDAY`/`BYMONTH` selectors, and `RECURRENCE-ID` overrides. A rule it cannot
-  read is treated as the one-off the event was defined as — showing a meeting on a day it does not
-  happen is worse than missing a series.
+- **What it does not support is written down at the top of the module** and should stay that way. A
+  rule it cannot read is treated as the one-off the event was defined as — showing a meeting on a
+  day it does not happen is worse than missing a series.
+- **A series is expanded in the clock it was written in, then moved to the reader's.** One offset for
+  a whole series is an hour out for half the year. Outlook's times get the same care from the other
+  end: Graph reads a bare time as UTC and answers in UTC, so `microsoft::Client::events` converts
+  both ways and leaves all-day events, which are dates, alone.
 - **A malformed fixture is a folded line.** A stray leading space in a test calendar is a
   continuation to RFC 5545, so it silently glues `SUMMARY` onto the line above and the parser gets
   blamed. `calendar_file()` is built from a list of lines for exactly this reason.

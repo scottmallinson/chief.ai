@@ -482,15 +482,14 @@ fn read_duration(value: &str) -> Option<Duration> {
             unit => {
                 let count: i64 = digits.parse().ok()?;
                 digits.clear();
-                total = total
-                    + match unit {
-                        'W' => Duration::try_weeks(count)?,
-                        'D' => Duration::try_days(count)?,
-                        'H' => Duration::try_hours(count)?,
-                        'M' => Duration::try_minutes(count)?,
-                        'S' => Duration::try_seconds(count)?,
-                        _ => return None,
-                    };
+                total += match unit {
+                    'W' => Duration::try_weeks(count)?,
+                    'D' => Duration::try_days(count)?,
+                    'H' => Duration::try_hours(count)?,
+                    'M' => Duration::try_minutes(count)?,
+                    'S' => Duration::try_seconds(count)?,
+                    _ => return None,
+                };
             }
         }
     }
