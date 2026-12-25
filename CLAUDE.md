@@ -909,6 +909,12 @@ model to turn each merge into a one-sentence achievement, and write it to `work_
 
 - It runs shortly after launch and then on an interval. A failing pass is never fatal — GitHub may
   be unreachable or the engine may still be loading — so it reports and tries again next time.
+- **The engine is started by the work that needs it, not by the pass.** Only writing the brief and
+  drafting a review request ask the model anything, so `wake` is called just before each and nearly
+  every pass leaves the model's memory alone.
+- The monthly journal is written once a day (`journal.rolled_up_on` in `settings`), only where a
+  month has changed, and never over a file the user has edited: what Chief wrote last is remembered
+  as a hash.
 - Every pass is **idempotent**: entries carry the pull request's identifier in `external_id`, and
   the unique index added in migration v2 means the same merge is never logged twice. Entries the
   user writes by hand have no `external_id`, which is why that index is partial.

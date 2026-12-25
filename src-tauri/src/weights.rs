@@ -282,6 +282,31 @@ where
         return Err(Error::UntrustedSource(url.to_string()));
     }
 
+    let http = reqwest::Client::builder()
+        .redirect(https_only())
+        // Between one piece and the next, not for the whole file: a slow line is
+        // allowed to be slow, and a dead one has to say so rather than leave the
+        // bar where it stopped for ever.
+        .read_timeout(STALLED)
+        .build()
+        .map_err(|error| Error::Transport(error.to_string()))?;
+
+    fetch(&http, url, destination, &mut on_progress).await
+}
+
+/// How long a download may go without a byte arriving.
+const STALLED: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// The transfer itself, once the address has been checked.
+async fn fetch<F>(
+    http: &reqwest::Client,
+    url: reqwest::Url,
+    destination: &Path,
+    on_progress: &mut F,
+) -> Result<(), Error>
+where
+    F: FnMut(DownloadProgress),
+{
     if let Some(folder) = destination.parent() {
         tokio::fs::create_dir_all(folder)
             .await
@@ -300,11 +325,6 @@ where
         total: 0,
     });
 
-    let http = reqwest::Client::builder()
-        .redirect(https_only())
-        .build()
-        .map_err(|error| Error::Transport(error.to_string()))?;
-
     let mut request = http.get(url);
     if already > 0 {
         request = request.header(reqwest::header::RANGE, format!("bytes={already}-"));
@@ -316,6 +336,15 @@ where
         .map_err(|error| Error::Transport(error.to_string()))?;
 
     let status = response.status();
+
+    // Everything arrived last time and the last step did not happen: the app
+    // was closed, or Windows held the file while something scanned it. There is
+    // nothing past the end to send, so asking for it is refused, and it would be
+    // refused again on every retry for as long as the file was there.
+    if already > 0 && status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+        return keep(&partial, destination, already, already, on_progress).await;
+    }
+
     if !status.is_success() {
         return Err(Error::Status {
             status: status.as_u16(),
@@ -372,21 +401,35 @@ where
         .map_err(|source| storage(&partial, source))?;
     drop(file);
 
+    keep(&partial, destination, completed, total, on_progress).await
+}
+
+/// Check that a whole file is a model and put it where the engine looks.
+async fn keep<F>(
+    partial: &Path,
+    destination: &Path,
+    completed: u64,
+    total: u64,
+    on_progress: &mut F,
+) -> Result<(), Error>
+where
+    F: FnMut(DownloadProgress),
+{
     on_progress(DownloadProgress {
         status: "Checking the download".to_string(),
         completed,
         total,
     });
 
-    if !looks_like_a_model(&partial).await? {
+    if !looks_like_a_model(partial).await? {
         // Keeping it would poison the resume: the next attempt would append to
         // whatever this is instead of fetching the model.
-        let _ = tokio::fs::remove_file(&partial).await;
+        let _ = tokio::fs::remove_file(partial).await;
 
         return Err(Error::NotAModel);
     }
 
-    tokio::fs::rename(&partial, destination)
+    tokio::fs::rename(partial, destination)
         .await
         .map_err(|source| storage(destination, source))?;
 
@@ -764,5 +807,34 @@ mod tests {
         tokio::fs::remove_dir_all(&dir)
             .await
             .expect("should clean up");
+    }
+
+    /// A download that finished and was never put in place used to be asked for
+    /// from beyond its own end, refused with a 416, and refused again on every
+    /// retry until somebody found the `.part` file and deleted it.
+    #[tokio::test]
+    async fn a_download_that_only_needed_its_last_step_is_finished() {
+        let root = std::env::temp_dir().join(format!("chief-weights-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("a scratch folder");
+        let destination = root.join("model.gguf");
+        std::fs::write(part_path(&destination), b"GGUF and the rest").expect("a whole part");
+
+        let (host, _server) = crate::llama::test_support::serve(vec![(
+            "HTTP/1.1 416 Range Not Satisfiable",
+            String::new(),
+        )]);
+        let done = fetch(
+            &reqwest::Client::new(),
+            reqwest::Url::parse(&host).expect("a URL"),
+            &destination,
+            &mut |_| {},
+        )
+        .await;
+
+        let kept = std::fs::read(&destination).ok();
+        let _ = std::fs::remove_dir_all(&root);
+
+        done.expect("nothing was left to download");
+        assert_eq!(kept.as_deref(), Some(&b"GGUF and the rest"[..]));
     }
 }

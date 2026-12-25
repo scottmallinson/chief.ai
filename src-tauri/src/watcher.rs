@@ -21,7 +21,6 @@
 //! debounce is what makes that one rather than several.
 
 use std::path::Path;
-use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Runtime};
@@ -114,9 +113,10 @@ pub fn spawn<R: Runtime>(app: &AppHandle<R>) {
 
         let root = context.corpus.root().to_path_buf();
 
-        // A std channel rather than a tokio one: `notify` calls the handler
-        // from its own thread, which is not inside the runtime.
-        let (events, arrivals) = mpsc::channel::<()>();
+        // One slot is enough: a second save before the first is read says
+        // nothing the first did not. Sending never waits, so it is safe from
+        // `notify`'s own thread, which is not inside the runtime.
+        let (events, mut arrivals) = tokio::sync::mpsc::channel::<()>(1);
 
         let watcher =
             match notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
@@ -127,7 +127,7 @@ pub fn spawn<R: Runtime>(app: &AppHandle<R>) {
                 if event.paths.iter().any(|path| is_indexed(path)) {
                     // A closed channel means the drain task has gone, which means
                     // the app is going. Nothing to report.
-                    let _ = events.send(());
+                    let _ = events.try_send(());
                 }
             }) {
                 Ok(watcher) => watcher,
@@ -151,16 +151,20 @@ pub fn spawn<R: Runtime>(app: &AppHandle<R>) {
         let _watcher = watcher;
         let mut debounce = Debounce::new(QUIET);
 
-        loop {
-            match arrivals.recv_timeout(TICK) {
-                Ok(()) => debounce.note(Instant::now()),
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                // The sender has gone, so nothing more will arrive.
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
-            }
+        // Asleep until something is saved. This used to wait on a blocking channel
+        // in quarter-second turns, which held one of the runtime's few threads
+        // for as long as the app was open and woke the processor four times a
+        // second to find nothing.
+        while arrivals.recv().await.is_some() {
+            debounce.note(Instant::now());
 
-            if !debounce.take(Instant::now()) {
-                continue;
+            while !debounce.take(Instant::now()) {
+                if let Ok(arrived) = tokio::time::timeout(TICK, arrivals.recv()).await {
+                    if arrived.is_none() {
+                        return;
+                    }
+                    debounce.note(Instant::now());
+                }
             }
 
             let Ok(context) = crate::recipe::context(&app).await else {

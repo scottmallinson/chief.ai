@@ -266,22 +266,6 @@ where
 
 /// Everything one turn of the daemon does.
 async fn one_pass<R: Runtime>(app: AppHandle<R>) -> Outcome {
-    // The engine gives its memory back when nothing is using it, so a pass may
-    // have to start it. Failing to is not fatal and not worth reporting twice:
-    // the pass below will say so in its own terms.
-    //
-    // The guard is held for the whole pass, not just the start. The brief runs
-    // well past the idle timeout on a small model — without this the supervisor
-    // stops the engine halfway through, and every pass from then on dies at the
-    // same place.
-    let working = {
-        let engine = app.state::<crate::engine::Engine>();
-        let client = app.state::<llama::Client>();
-        let _ = engine.ensure_running(client.inner()).await;
-
-        engine.working()
-    };
-
     let mut outcome = Outcome::default();
 
     {
@@ -313,9 +297,6 @@ async fn one_pass<R: Runtime>(app: AppHandle<R>) -> Outcome {
     roll_up_old_work(&app).await;
     recount_facts(&app).await;
     outcome.yielded |= propose_for_one_thing(&app).await;
-
-    // The engine is free to go idle again from here.
-    drop(working);
 
     outcome
 }
@@ -419,13 +400,35 @@ async fn roll_up_old_work<R: Runtime>(app: &AppHandle<R>) {
         attention: app.state::<Attention>().inner().clone(),
     };
 
-    if !journal::due(&journal.corpus, chrono::Utc::now()).await {
+    if !journal::due(&journal.pool, chrono::Utc::now()).await {
         return;
     }
 
     if let Err(error) = journal::run_once(&journal).await {
         eprintln!("the journal could not be written: {error}");
     }
+}
+
+/// Start the engine for a piece of background work, and hold it open.
+///
+/// Asked for by the work that needs the model, at the moment it needs it, and
+/// not by the pass: nearly every pass reads GitHub and the calendars, writes rows
+/// in code and has nothing to ask. Starting the engine for each of those kept
+/// about four gigabytes in memory for ten minutes of every thirty.
+///
+/// A start that fails is said and carried on from. The work then fails on its
+/// own terms, with a sentence that belongs to it.
+async fn wake<R: Runtime>(app: &AppHandle<R>) -> crate::engine::Working {
+    let engine = app.state::<crate::engine::Engine>();
+    let client = app.state::<llama::Client>();
+    // Held first, so the idle supervisor cannot stop what is still loading.
+    let working = engine.working();
+
+    if let Err(error) = engine.start_and_wait(client.inner()).await {
+        eprintln!("the engine did not start for background work: {error}");
+    }
+
+    working
 }
 
 /// Write today's brief if today has not had one.
@@ -483,6 +486,17 @@ async fn brief_if_the_day_has_none<R: Runtime>(app: &AppHandle<R>) -> bool {
         }
     };
 
+    // Nothing connected is nothing to write about, and loading the model to find
+    // that out would cost gigabytes on every pass of a fresh install.
+    if !integrations::all_accounts(&pool)
+        .await
+        .is_ok_and(|accounts| !accounts.is_empty())
+    {
+        return false;
+    }
+
+    let _working = wake(app).await;
+
     match recipe::daily_brief(&context).await {
         Ok(brief) => eprintln!(
             "wrote the brief for {} from {}",
@@ -539,7 +553,7 @@ async fn propose_for_one_thing<R: Runtime>(app: &AppHandle<R>) -> bool {
         }
     };
 
-    match propose::run_if_enabled(&context, &attention).await {
+    match propose::run_if_enabled(&context, &attention, || wake(app)).await {
         Ok(Some(proposal)) => eprintln!("drafted {} at {}", proposal.title, proposal.path),
         Ok(None) => {}
         Err(error) => eprintln!("no draft this pass: {error}"),
