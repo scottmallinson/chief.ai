@@ -281,13 +281,18 @@ async fn github_with(held: Github) -> Mock {
 
 // ---- Microsoft Graph ------------------------------------------------------
 
-/// One meeting. `start` and `end` are local wall-clock stamps, which is what
-/// Graph returns.
+/// One meeting. `start` and `end` are what the user's clock says, and are written
+/// in UTC here because that is what Graph answers in.
 fn meeting(subject: &str, start: &str, end: &str, with: &[&str]) -> Value {
+    let utc = |at: &str| {
+        let stamp = crate::ingest::as_utc(at, &chrono::Local).expect("a real time");
+        format!("{}.0000000", &stamp[..19])
+    };
+
     json!({
         "subject": subject,
-        "start": { "dateTime": format!("{start}.0000000"), "timeZone": "UTC" },
-        "end": { "dateTime": format!("{end}.0000000"), "timeZone": "UTC" },
+        "start": { "dateTime": utc(start), "timeZone": "UTC" },
+        "end": { "dateTime": utc(end), "timeZone": "UTC" },
         "organizer": { "emailAddress": { "name": with.first().copied().unwrap_or("Me") } },
         "attendees": with.iter().map(|name| json!({ "emailAddress": { "name": name } })).collect::<Vec<_>>(),
         "isOnlineMeeting": false,
@@ -302,6 +307,9 @@ fn all_day(subject: &str, day: &str) -> Value {
         &format!("{day}T23:59:59"),
         &[],
     );
+    // A day belongs to no time zone, so Graph gives its midnight as it stands.
+    event["start"]["dateTime"] = json!(format!("{day}T00:00:00.0000000"));
+    event["end"]["dateTime"] = json!(format!("{day}T23:59:59.0000000"));
     event["isAllDay"] = json!(true);
     event
 }
@@ -339,7 +347,10 @@ async fn graph_with(events: Vec<Value>, inbox: Vec<Value>) -> Mock {
                 .iter()
                 .filter(|event| {
                     let start = event["start"]["dateTime"].as_str().unwrap_or_default();
-                    start >= from.as_str() && start < to.as_str()
+                    // To the second: the app writes milliseconds and Graph more.
+                    // Anything that overlaps the window is in it, as Graph has it.
+                    let end = event["end"]["dateTime"].as_str().unwrap_or_default();
+                    end.get(..19) > from.get(..19) && start.get(..19) < to.get(..19)
                 })
                 .collect();
             inside.sort_by_key(|event| {

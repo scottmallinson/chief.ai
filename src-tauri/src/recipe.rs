@@ -456,14 +456,22 @@ pub(crate) async fn read_subscriptions_at(
     context: &impl Reach,
     now: chrono::DateTime<chrono::Local>,
 ) -> Vec<(i64, Option<Vec<microsoft::Event>>)> {
+    let midnight = now.date_naive().and_time(chrono::NaiveTime::MIN);
+
+    read_subscriptions_between(context, midnight, midnight + chrono::Duration::days(1)).await
+}
+
+/// What each subscribed calendar holds between two moments on the user's clock.
+pub(crate) async fn read_subscriptions_between(
+    context: &impl Reach,
+    from: chrono::NaiveDateTime,
+    to: chrono::NaiveDateTime,
+) -> Vec<(i64, Option<Vec<microsoft::Event>>)> {
     let Ok(accounts) =
         crate::integrations::accounts(context.pool(), crate::integrations::CALENDAR).await
     else {
         return Vec::new();
     };
-
-    let midnight = now.date_naive().and_time(chrono::NaiveTime::MIN);
-    let end = midnight + chrono::Duration::days(1);
 
     let mut found = Vec::new();
 
@@ -476,7 +484,7 @@ pub(crate) async fn read_subscriptions_at(
 
         match context
             .calendar()
-            .events(&credentials.access_token, midnight, end, &chrono::Local)
+            .events(&credentials.access_token, from, to, &chrono::Local)
             .await
         {
             Ok(events) => found.push((account.id, Some(events))),
