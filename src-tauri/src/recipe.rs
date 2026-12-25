@@ -462,7 +462,6 @@ pub(crate) async fn read_subscriptions_at(
         return Vec::new();
     };
 
-    let offset = now.offset().local_minus_utc();
     let midnight = now.date_naive().and_time(chrono::NaiveTime::MIN);
     let end = midnight + chrono::Duration::days(1);
 
@@ -477,7 +476,7 @@ pub(crate) async fn read_subscriptions_at(
 
         match context
             .calendar()
-            .events(&credentials.access_token, midnight, end, offset)
+            .events(&credentials.access_token, midnight, end, &chrono::Local)
             .await
         {
             Ok(events) => found.push((account.id, Some(events))),
