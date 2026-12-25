@@ -1527,7 +1527,7 @@ mod tests {
     }
 
     /// The stable parts lead, so llama.cpp's prefix cache has something to
-    /// match. `engine::arguments` passes `--cache-reuse`; this is the half of
+    /// match. `engine::arguments` passes `--swa-full`; this is the half of
     /// that bargain the prompt has to keep, and without it the flag buys
     /// nothing.
     #[test]

@@ -36,17 +36,6 @@ use crate::{db, gpu};
 /// whatever GGUF is on disk.
 pub const MODEL_ALIAS: &str = "chief";
 
-/// How far back the model can see. Tier-dependent rather than fixed: the window
-/// costs memory in the KV cache, and the machine that needs the smaller model
-/// needs the smaller window for the same reason. See [`crate::probe::Tier`].
-///
-/// This is the engine's window, not Chief's prompt budget.
-///
-/// The smallest run of tokens worth reusing from a cached prompt via KV
-/// shifting. Too small and the engine spends more on bookkeeping than it saves;
-/// 256 is the value llama.cpp's own guidance settles on.
-const CACHE_REUSE_CHUNK: u32 = 256;
-
 /// How long the engine may sit unused before its memory is given back.
 ///
 /// A resident model holds a couple of gigabytes on a machine written to have
@@ -330,20 +319,16 @@ pub(crate) fn arguments(weights: &Path, port: u16, tier: Tier) -> Vec<OsString> 
         OsString::from(port.to_string()),
         OsString::from("--ctx-size"),
         OsString::from(tier.context_size().to_string()),
-        // llama.cpp caches the KV state of a prompt prefix already; what it does
-        // not do by default is reuse a cache entry whose prefix only partly
-        // matches. Chief assembles every prompt with the stable parts first and
-        // the volatile parts last precisely so that reuse can happen, and this
-        // is the flag that lets it: prefill on a repeated prefix is paid once
-        // rather than on every turn, which on a CPU is the difference between a
-        // pause and a wait.
-        OsString::from("--cache-reuse"),
-        OsString::from(CACHE_REUSE_CHUNK.to_string()),
-        // Gemma keeps most of its layers' memory for a sliding window of recent
-        // text only, and with the window at its default size llama.cpp cannot
-        // reuse part of a prompt at all: it logs `cache_reuse is not supported
-        // by this context` and reads every prompt from the start. Keeping the
-        // whole window costs about 100 MB and gives the flag above its effect.
+        // Reading a prompt is the slow half of a question on a CPU, and Chief puts
+        // the stable parts first so that the start of one prompt is the start of
+        // the next. llama.cpp reuses that start only if it still has it, and for
+        // Gemma it keeps most layers' memory for a short window of recent text
+        // and throws the rest away. Keeping all of it costs about 100 MB.
+        //
+        // Not `--cache-reuse`, which was here before and which the engine ignored
+        // for Gemma, with one line in its log. It also reuses text from further
+        // in, worked out against whatever the last prompt said before it. An
+        // identical start is the only part that is certainly the same.
         OsString::from("--swa-full"),
         // Most of what Chief asks for repeats what it just handed over: a title,
         // a key, a time. This guesses the next few tokens from the last place
@@ -1223,37 +1208,25 @@ mod tests {
     }
 
     #[test]
-    fn lets_a_repeated_prompt_prefix_be_reused_rather_than_recomputed() {
-        // Prefill is the dominant cost of a question on a CPU, and llama.cpp
-        // will not reuse a partly matching prefix unless asked. Without this
-        // flag every turn pays for the whole prompt again.
-        let arguments = arguments(Path::new("/models/model.gguf"), 11435, Tier::Standard);
-        let rendered: Vec<String> = arguments
-            .iter()
-            .map(|argument| argument.to_string_lossy().into_owned())
-            .collect();
+    fn lets_a_repeated_prompt_start_be_reused_and_nothing_else() {
+        // Reading the prompt is most of what a question costs on a CPU, and for
+        // Gemma llama.cpp rereads all of it unless the whole window is kept.
+        for tier in [Tier::Standard, Tier::Light] {
+            let arguments = arguments(Path::new("/models/model.gguf"), 11435, tier);
 
-        let at = rendered
-            .iter()
-            .position(|argument| argument == "--cache-reuse")
-            .expect("prompt-prefix reuse should be enabled");
-
-        let chunk: u32 = rendered[at + 1]
-            .parse()
-            .expect("the reuse chunk should be a number");
-        assert!(chunk > 0, "a chunk of zero leaves reuse switched off");
-
-        // The engine drops the flag above, with a line in its log and nothing
-        // else, for a model with a sliding window unless the window is kept whole.
-        assert!(
-            rendered.iter().any(|argument| argument == "--swa-full"),
-            "without a full window the engine ignores --cache-reuse"
-        );
+            assert!(
+                arguments.iter().any(|argument| argument == "--swa-full"),
+                "{tier:?} would read every prompt from its first word"
+            );
+            // Text from the middle of an earlier prompt was worked out against
+            // that prompt, so it is not the same thing as reading it again.
+            assert!(!arguments.iter().any(|argument| argument == "--cache-reuse"));
+        }
     }
 
     #[test]
     fn keeps_every_question_on_one_slot_so_the_reuse_is_reachable() {
-        // `--cache-reuse` is worth nothing if consecutive questions land on
+        // `--swa-full` is worth nothing if consecutive questions land on
         // different slots: llama.cpp defaults to four and picks the least
         // recently used, so each question meets a cache belonging to some
         // other conversation. Chief asks one question at a time, so one slot

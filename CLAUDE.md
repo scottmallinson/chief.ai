@@ -320,16 +320,18 @@ the user to install a runtime, which is the whole reason the engine is a module 
 - **One slot, and an inactivity timeout rather than a deadline.** `--parallel 1` because Chief
   asks one question at a time: llama.cpp defaults to four slots and hands each request the least
   recently used one, so consecutive questions meet a cache belonging to some other conversation
-  and `--cache-reuse` never pays. And the HTTP client uses `read_timeout`, not `timeout` — the
+  and reusing a prompt never pays. And the HTTP client uses `read_timeout`, not `timeout` — the
   latter bounds the whole exchange including the body, which on a streamed answer is a limit on
   how much the model may say rather than on how long it may stall.
-- **`--swa-full` is what makes `--cache-reuse` work on Gemma**, and nothing says so but a line in the
-  engine's log: without it llama.cpp answers `cache_reuse is not supported by this context` and
-  reads every prompt from its first word. It costs about 100 MB. `--spec-type ngram-simple` has the
-  engine guess the next few tokens from where the same words last appeared, and check the guess in
-  one step, because most of what Chief asks for repeats the lines it was given. A guess of 16
-  tokens, not the default 48: on the Jira report the default was slower than no guessing. Measured
-  on the 8 GB CPU machine only, so Metal and Vulkan are still to check.
+- **`--swa-full` is what lets Gemma reuse a prompt.** Without it llama.cpp keeps most layers' memory
+  for a short window only and reads every prompt from its first word. It costs about 100 MB. Not
+  `--cache-reuse`: the engine ignored that for Gemma, and with the window kept it would also reuse
+  text from the middle of an earlier prompt, worked out against different words.
+- **`--spec-type ngram-simple` has the engine guess the next few tokens** from where the same words
+  last appeared, and check the guess in one step, because most of what Chief asks for repeats the
+  lines it was given. A guess of 16 tokens, not the default 48: on the Jira report the default was
+  slower than no guessing. Measured on the 8 GB CPU machine only, so Metal and Vulkan are still to
+  check.
 - Two things llama.cpp makes unnecessary that Ollama needed. The **context window** is a launch flag
   (`--ctx-size`), not a per-request option, so no request can evict the weights and there is no
   keep-alive to negotiate — the server owns one model for its lifetime. And it **warms itself** as
