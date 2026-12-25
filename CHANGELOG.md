@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.28.4 (2026-12-25)
+
+### Fixes
+
+- **agent:** finish a download that only needed its last step ([563cbfd](https://github.com/scottmallinson/chief.ai/commit/563cbfdd0b28a0668471f5bd24a45aecf38bba2a))
+- **corpus:** roll the journal up once a day and keep what the user wrote ([94bd71e](https://github.com/scottmallinson/chief.ai/commit/94bd71e62345b404d94f20fbe67a65516939cc03))
+
+### Performance
+
+- **corpus:** let the folder watcher sleep until something is saved ([05c81a1](https://github.com/scottmallinson/chief.ai/commit/05c81a1a931451e95dec4c17bc8b23709e426502))
+- **daemon:** start the engine only for work that asks the model something ([8992d96](https://github.com/scottmallinson/chief.ai/commit/8992d964dc0b98248bb100e62f413ed56130de62))
+
 ## 0.28.3 (2026-12-25)
 
 ### Performance

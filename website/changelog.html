@@ -116,15 +116,53 @@
         Every release of Chief since the first one. The list is written from the commits at release
         time rather than by hand, so it says what actually shipped — and a release only happens when
         something a person can download has changed. Version
-        <span data-version>0.28.3</span> is current.
+        <span data-version>0.28.4</span> is current.
       </p>
 
       <div class="changelog">
+        <section class="release" id="v0-28-4">
+          <div class="release-mark">
+            <p class="release-version">0.28.4</p>
+            <p class="release-date mono">2026-12-25</p>
+            <p class="release-latest">current release</p>
+          </div>
+          <div class="release-changes">
+            <div class="release-group">
+              <p class="micro">Fixes</p>
+              <ul class="change-list">
+                <li class="change">
+                  <span class="change-scope mono">agent</span>
+                  <span class="change-subject">finish a download that only needed its last step</span>
+                  <a class="change-sha mono" href="https://github.com/scottmallinson/chief.ai/commit/563cbfdd0b28a0668471f5bd24a45aecf38bba2a">563cbfd</a>
+                </li>
+                <li class="change">
+                  <span class="change-scope mono">corpus</span>
+                  <span class="change-subject">roll the journal up once a day and keep what the user wrote</span>
+                  <a class="change-sha mono" href="https://github.com/scottmallinson/chief.ai/commit/94bd71e62345b404d94f20fbe67a65516939cc03">94bd71e</a>
+                </li>
+              </ul>
+            </div>
+            <div class="release-group">
+              <p class="micro">Performance</p>
+              <ul class="change-list">
+                <li class="change">
+                  <span class="change-scope mono">corpus</span>
+                  <span class="change-subject">let the folder watcher sleep until something is saved</span>
+                  <a class="change-sha mono" href="https://github.com/scottmallinson/chief.ai/commit/05c81a1a931451e95dec4c17bc8b23709e426502">05c81a1</a>
+                </li>
+                <li class="change">
+                  <span class="change-scope mono">daemon</span>
+                  <span class="change-subject">start the engine only for work that asks the model something</span>
+                  <a class="change-sha mono" href="https://github.com/scottmallinson/chief.ai/commit/8992d964dc0b98248bb100e62f413ed56130de62">8992d96</a>
+                </li>
+              </ul>
+            </div>
+          </div>
+        </section>
         <section class="release" id="v0-28-3">
           <div class="release-mark">
             <p class="release-version">0.28.3</p>
             <p class="release-date mono">2026-12-25</p>
-            <p class="release-latest">current release</p>
           </div>
           <div class="release-changes">
             <div class="release-group">
