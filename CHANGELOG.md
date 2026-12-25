@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.28.2 (2026-12-25)
+
+### Fixes
+
+- **integrations:** read the calendar on the user's own clock, whole week included ([b7eecb3](https://github.com/scottmallinson/chief.ai/commit/b7eecb3d0938ae4cbf48cbf1f0f4ea4edc9d893f))
+- **integrations:** place subscribed-calendar meetings as calendar apps do ([5765459](https://github.com/scottmallinson/chief.ai/commit/5765459d67ba92ef477e8bb6ad2d3b1241501e8b))
+
 ## 0.28.1 (2026-12-22)
 
 ### Fixes
