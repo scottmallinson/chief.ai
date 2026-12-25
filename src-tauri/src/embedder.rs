@@ -119,7 +119,17 @@ async fn bring_up<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     let weights_file = weights::EMBEDDER.path(&data_dir);
     if !weights_file.is_file() {
-        return Err("the embedding weights have not been downloaded".to_string());
+        // Before the main model is here, setup is about to fetch both. After
+        // that nothing else ever would: this download used to be tried once,
+        // beside the main one, and a connection that dropped at that moment left
+        // the slow path on for as long as Chief was installed.
+        if !app.state::<engine::Engine>().has_weights() {
+            return Err("the model has not been downloaded yet".to_string());
+        }
+
+        weights::download(&weights::EMBEDDER, &weights_file, |_| {})
+            .await
+            .map_err(|error| error.to_string())?;
     }
 
     let server = engine::find_server().ok_or("no llama-server to run it")?;
