@@ -90,7 +90,7 @@ pub enum Range {
 
 impl Range {
     /// The instants Graph is asked for, in this machine's own time zone.
-    fn window(self) -> (String, String) {
+    fn window(self) -> (chrono::NaiveDateTime, chrono::NaiveDateTime) {
         let now = chrono::Local::now();
         let midnight = now.date_naive().and_hms_opt(0, 0, 0).unwrap_or_default();
 
@@ -100,12 +100,7 @@ impl Range {
             Self::Week => (midnight, 7),
         };
 
-        let to = from + chrono::Duration::days(days);
-
-        (
-            from.format("%Y-%m-%dT%H:%M:%S").to_string(),
-            to.format("%Y-%m-%dT%H:%M:%S").to_string(),
-        )
+        (from, from + chrono::Duration::days(days))
     }
 }
 
@@ -221,7 +216,7 @@ pub fn catalog() -> Vec<Tool> {
         }),
         Tool::function(ToolFunction {
             name: FETCH_CALENDAR.to_string(),
-            description: "Fetch the user's Outlook calendar: meetings, when they are, and \
+            description: "Fetch the user's calendar: meetings, when they are, and \
                  who is in them. Call this whenever the user asks about their day, their \
                  schedule, a meeting, or who they are seeing."
                 .to_string(),
@@ -293,19 +288,23 @@ pub async fn catalog_for(pool: &SqlitePool) -> Offer {
     match (
         connected(integrations::GITHUB).await,
         connected(integrations::MICROSOFT).await,
+        connected(integrations::CALENDAR).await,
     ) {
-        (Ok(github), Ok(microsoft)) => offer_for(github, microsoft),
-        _ => offer_for(true, true),
+        (Ok(github), Ok(microsoft), Ok(subscribed)) => {
+            offer_for(github, microsoft || subscribed, microsoft)
+        }
+        _ => offer_for(true, true, true),
     }
 }
 
 /// The pure half of [`catalog_for`], so the mapping is tested without a database.
-fn offer_for(github: bool, microsoft: bool) -> Offer {
+fn offer_for(github: bool, calendar: bool, mail: bool) -> Offer {
     let tools = catalog()
         .into_iter()
         .filter(|tool| match tool.function.name.as_str() {
             FETCH_GITHUB_PRS => github,
-            FETCH_CALENDAR | FETCH_RECENT_MAIL => microsoft,
+            FETCH_CALENDAR => calendar,
+            FETCH_RECENT_MAIL => mail,
             _ => true,
         })
         .collect();
@@ -314,8 +313,11 @@ fn offer_for(github: bool, microsoft: bool) -> Offer {
     if !github {
         missing.push("GitHub pull requests");
     }
-    if !microsoft {
-        missing.push("Outlook calendar and mail");
+    match (calendar, mail) {
+        (true, true) => {}
+        (true, false) => missing.push("Outlook mail"),
+        // A machine with mail has a calendar: the same sign-in reads both.
+        (false, _) => missing.push("Outlook calendar and mail"),
     }
 
     let not_connected = (!missing.is_empty()).then(|| {
@@ -790,13 +792,66 @@ enum OutlookRead {
     Messages,
 }
 
+/// What a calendar read from a pasted address is called in an answer.
+const SUBSCRIBED: &str = "Subscribed calendar";
+
 /// Read the user's calendar with their own token.
 pub(crate) async fn fetch_calendar(
     context: &Context,
     range: Range,
 ) -> Result<Value, microsoft::Error> {
     let (from, to) = range.window();
-    let (events, accounts) = read_outlook(context, &OutlookRead::Events { from, to }).await?;
+    let stamp = |at: chrono::NaiveDateTime| at.format("%Y-%m-%dT%H:%M:%S").to_string();
+
+    let subscribed = crate::recipe::read_subscriptions_between(context, from, to).await;
+    let outlook = read_outlook(
+        context,
+        &OutlookRead::Events {
+            from: stamp(from),
+            to: stamp(to),
+        },
+    )
+    .await;
+
+    // Two kinds of calendar, one answer. Outlook having nothing to say is only
+    // the answer when no other calendar could be read either.
+    let (mut events, mut accounts) = match outlook {
+        Ok((Value::Array(events), accounts)) => (events, accounts),
+        Ok((_, accounts)) => (Vec::new(), accounts),
+        // Nothing could be read at all, which must never look like a free day.
+        Err(error) if subscribed.iter().all(|(_, read)| read.is_none()) => {
+            return match error {
+                microsoft::Error::NotConnected if !subscribed.is_empty() => {
+                    Ok(json!({ "error": "the subscribed calendar could not be read" }))
+                }
+                error => Err(error),
+            };
+        }
+        Err(microsoft::Error::NotConnected) => (Vec::new(), Vec::new()),
+        Err(error) => (
+            Vec::new(),
+            vec![json!({ "account": "Outlook", "error": error.to_string() })],
+        ),
+    };
+
+    for (_, read) in subscribed {
+        // Named for what it is and never by its address, which is a credential.
+        accounts.push(match read {
+            Some(found) => {
+                let report = json!({ "account": SUBSCRIBED, "count": found.len() });
+                events.extend(found.into_iter().map(|event| {
+                    let mut entry = as_entry(event);
+                    entry["account"] = json!(SUBSCRIBED);
+                    entry
+                }));
+                report
+            }
+            None => json!({ "account": SUBSCRIBED, "error": "it could not be read" }),
+        });
+    }
+
+    events.sort_by(|one, other| one["start"].as_str().cmp(&other["start"].as_str()));
+    let events = Value::Array(events);
 
     let mut result = json!({
         "events": events,
@@ -1224,7 +1279,7 @@ mod tests {
     #[test]
     fn a_named_range_becomes_instants_rather_than_leaving_the_model_to_count() {
         let (from, to) = Range::Today.window();
-        assert!(from.contains("T00:00:00"), "{from}");
+        assert_eq!(from.time(), chrono::NaiveTime::MIN);
         assert!(to > from);
 
         let (tomorrow_from, _) = Range::Tomorrow.window();
@@ -1656,7 +1711,7 @@ mod tests {
 
     #[test]
     fn offers_every_tool_when_everything_is_connected() {
-        let offer = offer_for(true, true);
+        let offer = offer_for(true, true, true);
 
         assert_eq!(
             names(&offer),
@@ -1672,7 +1727,7 @@ mod tests {
 
     #[test]
     fn leaves_out_the_tools_of_a_service_that_is_not_connected() {
-        let github_only = offer_for(true, false);
+        let github_only = offer_for(true, false, false);
         assert_eq!(names(&github_only), [FETCH_GITHUB_PRS, FETCH_WORK_OVERVIEW]);
         let note = github_only
             .not_connected
@@ -1680,7 +1735,7 @@ mod tests {
         assert!(note.contains("Outlook"), "{note}");
         assert!(!note.contains("GitHub"), "{note}");
 
-        let outlook_only = offer_for(false, true);
+        let outlook_only = offer_for(false, true, true);
         assert_eq!(
             names(&outlook_only),
             [FETCH_CALENDAR, FETCH_RECENT_MAIL, FETCH_WORK_OVERVIEW]
@@ -1691,7 +1746,7 @@ mod tests {
         assert!(note.contains("GitHub"), "{note}");
         assert!(!note.contains("Outlook"), "{note}");
 
-        let nothing = offer_for(false, false);
+        let nothing = offer_for(false, false, false);
         assert_eq!(names(&nothing), [FETCH_WORK_OVERVIEW]);
         let note = nothing.not_connected.expect("should say what is missing");
         assert!(
@@ -1704,7 +1759,9 @@ mod tests {
     /// connected", so the sentence has to be in the prompt instead.
     #[test]
     fn the_note_tells_the_model_what_to_say_and_not_to_guess() {
-        let note = offer_for(false, false).not_connected.expect("a note");
+        let note = offer_for(false, false, false)
+            .not_connected
+            .expect("a note");
         assert!(note.contains("not connected"), "{note}");
         assert!(note.contains("Settings"), "{note}");
         assert!(note.contains("Do not guess"), "{note}");
@@ -1826,5 +1883,63 @@ mod tests {
             None
         );
         assert!(not_connected_for(&pool, Route::Mail).await.is_some());
+    }
+
+    /// A person whose only calendar is a pasted address can ask about tomorrow
+    /// and about the week, not only about today.
+    #[tokio::test]
+    async fn a_subscribed_calendar_answers_for_tomorrow_and_for_the_week() {
+        let tomorrow = chrono::Local::now().date_naive() + chrono::Duration::days(1);
+        let file: &'static str = Box::leak(
+            format!(
+                "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:a\r\nSUMMARY:Planning\r\n\
+                 DTSTART:{}T093000\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+                tomorrow.format("%Y%m%d")
+            )
+            .into_boxed_str(),
+        );
+        let (host, _server) = serve(vec![("HTTP/1.1 200 OK", file); 3]);
+        let mut context = context(&host).await;
+        context.calendar = crate::calendar::Client::insecure().expect("client");
+        integrations::save(
+            &context.pool,
+            integrations::NewAccount {
+                service: integrations::CALENDAR,
+                account_key: &host,
+                identity: None,
+                credential_kind: integrations::SUBSCRIPTION,
+                access_token: &host,
+                refresh_token: None,
+                expires_at: None,
+                scopes: None,
+                client_id: None,
+                client_secret: None,
+            },
+        )
+        .await
+        .expect("saved");
+
+        for (range, expected) in [("today", 0), ("tomorrow", 1), ("week", 1)] {
+            let result =
+                dispatch(&context, &call("fetch_calendar", json!({ "range": range }))).await;
+            assert_eq!(result["count"], json!(expected), "{range}: {result}");
+            assert!(
+                !result.to_string().contains(&host),
+                "the address is a credential: {result}"
+            );
+        }
+
+        let offer = catalog_for(&context.pool).await;
+        assert!(offer
+            .tools
+            .iter()
+            .any(|tool| tool.function.name == FETCH_CALENDAR));
+        let missing = offer.not_connected.expect("a note");
+        assert!(!missing.contains("calendar"), "{missing}");
+
+        // The stub has nothing left to say, so the calendar cannot be read. That
+        // must never look like a free day.
+        let unread = dispatch(&context, &call("fetch_calendar", json!({}))).await;
+        assert!(unread["error"].is_string(), "{unread}");
     }
 }

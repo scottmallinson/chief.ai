@@ -417,6 +417,11 @@ impl Client {
     /// asking for `events` returns the series and leaves the app to work out
     /// which Tuesday it is, which is exactly the date arithmetic a small model
     /// is bad at and Chief does deterministically or not at all.
+    ///
+    /// `from` and `to` are read off the user's own clock, and so are the times
+    /// that come back. Graph takes a time with no offset for UTC and answers in
+    /// UTC, so both directions are converted here; without that a meeting in
+    /// London is an hour out all summer and one in New York is five.
     pub async fn events(
         &self,
         access_token: &str,
@@ -424,17 +429,46 @@ impl Client {
         to: &str,
         limit: u8,
     ) -> Result<Vec<Event>, Error> {
+        self.events_in(access_token, from, to, limit, &chrono::Local)
+            .await
+    }
+
+    /// [`Client::events`] for a stated time zone, so the conversion is tested
+    /// somewhere other than the zone the tests happen to run in.
+    async fn events_in<Tz: chrono::TimeZone>(
+        &self,
+        access_token: &str,
+        from: &str,
+        to: &str,
+        limit: u8,
+        zone: &Tz,
+    ) -> Result<Vec<Event>, Error> {
+        // `None` only for a time this did not write, sent as it stands.
+        let instant = |at: &str| crate::ingest::as_utc(at, zone).unwrap_or_else(|| at.to_string());
         let url = format!(
             "{}/v1.0/me/calendarView?startDateTime={}&endDateTime={}&$top={}&$orderby=start/dateTime&$select=subject,start,end,organizer,attendees,isOnlineMeeting,isAllDay",
             self.graph_host,
-            urlencode(from),
-            urlencode(to),
+            urlencode(&instant(from)),
+            urlencode(&instant(to)),
             limit
         );
 
         let page: Page<RawEvent> = self.read(access_token, &url).await?;
 
-        Ok(page.value.into_iter().map(RawEvent::reduce).collect())
+        Ok(page
+            .value
+            .into_iter()
+            .map(RawEvent::reduce)
+            .map(|event| on_the_users_clock(event, zone))
+            // A day belongs to no time zone, so the window in UTC catches the
+            // end of a neighbouring one. Whether it is wanted is a question
+            // about dates.
+            .filter(|event| {
+                !event.all_day
+                    || (event.start.get(..19) < to.get(..19)
+                        && event.end.get(..19) > from.get(..19))
+            })
+            .collect())
     }
 
     /// The most recent messages in the inbox.
@@ -498,6 +532,30 @@ struct RawEvent {
     attendees: Vec<Recipient>,
     is_online_meeting: Option<bool>,
     is_all_day: Option<bool>,
+}
+
+/// A time Graph gave in UTC, as the user's clock shows it.
+///
+/// An all-day event is a date rather than an instant: Graph gives its midnight
+/// as it stands, and moving it would put it on the day before for anyone west of
+/// Greenwich.
+fn on_the_users_clock<Tz: chrono::TimeZone>(mut event: Event, zone: &Tz) -> Event {
+    if event.all_day {
+        return event;
+    }
+
+    for time in [&mut event.start, &mut event.end] {
+        let stem = time.split('.').next().unwrap_or(time).trim_end_matches('Z');
+        if let Ok(utc) = chrono::NaiveDateTime::parse_from_str(stem, "%Y-%m-%dT%H:%M:%S") {
+            *time = zone
+                .from_utc_datetime(&utc)
+                .naive_local()
+                .format("%Y-%m-%dT%H:%M:%S")
+                .to_string();
+        }
+    }
+
+    event
 }
 
 impl RawEvent {
@@ -893,5 +951,50 @@ mod tests {
             .expect_err("401 should be rejected");
 
         assert!(matches!(error, Error::TokenRejected), "{error:?}");
+    }
+
+    /// New York in January, five hours behind UTC. Graph reads a time with no
+    /// offset as UTC and answers in UTC, so both halves have to be converted.
+    #[tokio::test]
+    async fn a_meeting_is_shown_at_the_time_on_the_users_own_clock() {
+        const DAY: &str = r#"{"value":[
+            {"subject":"Planning","start":{"dateTime":"2026-01-12T14:00:00.0000000","timeZone":"UTC"},
+             "end":{"dateTime":"2026-01-12T15:00:00.0000000","timeZone":"UTC"}},
+            {"subject":"Bank holiday","start":{"dateTime":"2026-01-12T00:00:00.0000000","timeZone":"UTC"},
+             "end":{"dateTime":"2026-01-13T00:00:00.0000000","timeZone":"UTC"},"isAllDay":true},
+            {"subject":"Tomorrow's leave","start":{"dateTime":"2026-01-13T00:00:00.0000000","timeZone":"UTC"},
+             "end":{"dateTime":"2026-01-14T00:00:00.0000000","timeZone":"UTC"},"isAllDay":true}]}"#;
+        let (host, server) = crate::llama::test_support::serve(vec![("HTTP/1.1 200 OK", DAY)]);
+        let new_york = chrono::FixedOffset::west_opt(5 * 3_600).expect("a real offset");
+
+        let events = Client::against(&host)
+            .expect("client")
+            .events_in(
+                "token",
+                "2026-01-12T00:00:00",
+                "2026-01-13T00:00:00",
+                25,
+                &new_york,
+            )
+            .await
+            .expect("events");
+
+        let shown: Vec<(&str, &str)> = events
+            .iter()
+            .map(|event| (event.subject.as_str(), &event.start[..16]))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("Planning", "2026-01-12T09:00"),
+                ("Bank holiday", "2026-01-12T00:00")
+            ]
+        );
+
+        let asked = server.await.expect("server").join("");
+        assert!(
+            asked.contains("startDateTime=2026-01-12T05%3A00%3A00.000Z"),
+            "the day has to begin at the user's midnight: {asked}"
+        );
     }
 }

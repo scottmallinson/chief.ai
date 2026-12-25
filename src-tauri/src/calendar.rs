@@ -197,17 +197,17 @@ impl Client {
     }
 
     /// The events in this subscription between two local moments.
-    pub async fn events(
+    pub async fn events<Tz: chrono::TimeZone>(
         &self,
         url: &str,
         from: chrono::NaiveDateTime,
         to: chrono::NaiveDateTime,
-        offset_seconds: i32,
+        reader: &Tz,
     ) -> Result<Vec<Event>, Error> {
         let text = self.read(url).await?;
         let parsed = ical::parse(&text);
 
-        Ok(ical::occurrences(&parsed, from, to, offset_seconds)
+        Ok(ical::occurrences(&parsed, from, to, reader)
             .into_iter()
             .map(as_event)
             .collect())
@@ -386,7 +386,7 @@ mod fetching {
         // 5 October 2026 is a Monday, six weeks after the series began.
         let (from, to) = monday(5);
         let events = client
-            .events(&host, from, to, 0)
+            .events(&host, from, to, &chrono::Utc)
             .await
             .expect("should read");
 
@@ -403,7 +403,7 @@ mod fetching {
 
         let (from, to) = monday(6); // a Tuesday
         assert!(client
-            .events(&host, from, to, 0)
+            .events(&host, from, to, &chrono::Utc)
             .await
             .expect("read")
             .is_empty());
