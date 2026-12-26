@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.29.3 (2026-12-26)
+
+### Performance
+
+- **agent:** start answering follow-up questions in half the time ([c9ce2ab](https://github.com/scottmallinson/chief.ai/commit/c9ce2ab77d1ed0da706ecf660fce53f3a05fa48b))
+
 ## 0.29.2 (2026-12-26)
 
 ### Fixes
