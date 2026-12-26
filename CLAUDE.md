@@ -389,6 +389,13 @@ the user to install a runtime, which is the whole reason the engine is a module 
 - `agent::respond` is the orchestration loop: ask, run any `tool_calls`, append each result as a
   `tool` message, repeat until the model answers in words. It is bounded by `MAX_TOOL_ROUNDS` so a
   model that will not stop calling tools cannot spin forever.
+- **A call the model only describes is asked for again, as a call.** Gemma 4 E2B sometimes answers
+  "fetch_github_prs with state open" instead of making the call: 17 of 88 questions with only GitHub
+  connected, 4 of 146 with everything connected. `tools::describes_a_call` looks at the first word of
+  the _reply_, never at the question, and `respond` sends the same prompt once more with
+  `tool_choice: required`. All 21 then made a call, for about 1.5 s on those questions and nothing on
+  the rest. Requiring a tool on every question, with an "answer directly" one added, was no more
+  accurate, and having the model pick from a lettered list was much worse (105 of 146 against 127).
 - Answers **stream**. `Client::chat_stream` reads the server-sent events `llama-server` writes and
   `respond` forwards each piece to the window on the `agent-stream` event, tagged with the
   `requestId` the renderer generated. The finished answer is still returned from `ask_agent`, so a

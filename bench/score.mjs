@@ -29,25 +29,34 @@ export function readRunnerFile(file) {
   };
 }
 
-/** The pieces of a server-sent-event stream: text, and tool calls in order. */
+/**
+ * The pieces of a reply: text, and tool calls in order.
+ *
+ * Most replies are a server-sent-event stream. One Chief does not show as it is
+ * written, such as a tool call it had to ask for twice, is a single JSON object
+ * with a `message` where a stream has `delta`s.
+ */
 export function parseStream(text) {
   let content = '';
   let finish = null;
   const calls = new Map();
 
-  for (const line of text.split('\n')) {
-    if (!line.startsWith('data: ') || line.includes('[DONE]')) continue;
+  const whole = text.trimStart().startsWith('{');
+
+  for (const line of whole ? [text] : text.split('\n')) {
+    if (!whole && (!line.startsWith('data: ') || line.includes('[DONE]'))) continue;
     let event;
     try {
-      event = JSON.parse(line.slice(6));
+      event = JSON.parse(whole ? line : line.slice(6));
     } catch {
       continue;
     }
     for (const choice of event.choices ?? []) {
-      const delta = choice.delta ?? {};
+      const delta = choice.delta ?? choice.message ?? {};
       if (typeof delta.content === 'string') content += delta.content;
-      for (const call of delta.tool_calls ?? []) {
-        const slot = calls.get(call.index ?? 0) ?? { name: '', arguments: '' };
+      for (const [position, call] of (delta.tool_calls ?? []).entries()) {
+        const at = call.index ?? (whole ? position : 0);
+        const slot = calls.get(at) ?? { name: '', arguments: '' };
         if (call.function?.name) slot.name += call.function.name;
         if (call.function?.arguments !== undefined) {
           slot.arguments +=
@@ -55,7 +64,7 @@ export function parseStream(text) {
               ? call.function.arguments
               : JSON.stringify(call.function.arguments);
         }
-        calls.set(call.index ?? 0, slot);
+        calls.set(at, slot);
       }
       if (choice.finish_reason) finish = choice.finish_reason;
     }

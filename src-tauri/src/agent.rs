@@ -537,6 +537,22 @@ where
             }
         }
 
+        // A model that describes the call instead of making it. The question
+        // needs a lookup and the model knows which, so ask once more and accept
+        // nothing but a call. If there is still none, `vetted` says so.
+        if reply.tool_calls.is_empty() && offer_tools && tools::describes_a_call(&reply.content) {
+            if shown {
+                on_update(Update::Restart);
+                shown = false;
+            }
+
+            match client.chat(&request.requiring_a_tool()).await {
+                Ok(called) => reply = called,
+                Err(error) if is_unusable_tool_output(&error) => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+
         if reply.tool_calls.is_empty() {
             return Ok(vetted(reply.content, offer_tools_at_first, ran_a_tool));
         }
@@ -2504,6 +2520,88 @@ mod orchestration_tests {
             "the call should have run"
         );
         github_server.await.expect("GitHub should have been asked");
+    }
+
+    /// Gemma 4 E2B's way of getting this wrong, as it was recorded.
+    #[tokio::test]
+    async fn asks_again_for_a_call_the_model_only_described() {
+        let made = json!({ "choices": [{ "message": {
+            "role": "assistant",
+            "content": null,
+            "tool_calls": [{ "id": "1", "type": "function", "function": {
+                "name": "fetch_github_prs",
+                "arguments": r#"{"state":"open","whose":"mine"}"#,
+            }}],
+        }}]});
+        let (base_url, server) = serve(vec![
+            (
+                "HTTP/1.1 200 OK",
+                writes_a_call_as_text("fetch_github_prs\nstate: open\nwhose: mine"),
+            ),
+            ("HTTP/1.1 200 OK", made.to_string()),
+            ("HTTP/1.1 200 OK", answers()),
+        ]);
+        let client = Client::with_base_url(&base_url).expect("loopback should be allowed");
+
+        let (github_host, github_server) = serve(vec![("HTTP/1.1 200 OK", SEARCH_RESULTS)]);
+        let context = context_connected_to(&github_host).await;
+
+        let mut updates = Vec::new();
+        let answer = respond(
+            &client,
+            &context,
+            MODEL,
+            asked("Which pull requests of mine are still open?"),
+            |update| updates.push(update),
+        )
+        .await
+        .expect("the stub should answer");
+
+        assert_eq!(answer, ANSWER);
+        assert!(
+            updates.contains(&Update::Restart),
+            "the name of a tool must not stay on screen: {updates:?}"
+        );
+
+        let requests = server.await.expect("the stub should finish");
+        assert_eq!(body_of(&requests[0])["tool_choice"], json!(null));
+        assert_eq!(body_of(&requests[1])["tool_choice"], json!("required"));
+        assert_eq!(
+            body_of(&requests[1])["messages"],
+            body_of(&requests[0])["messages"],
+            "the same prompt, so the engine has already read it"
+        );
+        assert_eq!(body_of(&requests[2])["tool_choice"], json!(null));
+        github_server.await.expect("GitHub should have been asked");
+    }
+
+    #[tokio::test]
+    async fn says_so_when_the_model_will_only_describe_the_call() {
+        let still = json!({ "choices": [{ "message": {
+            "role": "assistant", "content": "fetch_calendar with range tomorrow",
+        }}]});
+        let (base_url, server) = serve(vec![
+            (
+                "HTTP/1.1 200 OK",
+                writes_a_call_as_text("fetch_calendar with range tomorrow"),
+            ),
+            ("HTTP/1.1 200 OK", still.to_string()),
+        ]);
+        let client = Client::with_base_url(&base_url).expect("loopback should be allowed");
+        let context = context_connected_to("127.0.0.1:1").await;
+
+        let answer = respond(
+            &client,
+            &context,
+            MODEL,
+            asked("What is on tomorrow?"),
+            |_| {},
+        )
+        .await
+        .expect("the stub should answer");
+
+        assert_eq!(answer, COULD_NOT_LOOK_UP);
+        server.await.expect("the stub should finish");
     }
 
     #[tokio::test]
