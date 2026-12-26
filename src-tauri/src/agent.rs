@@ -934,7 +934,7 @@ where
                         role: Role::User,
                         content: prompt,
                     }],
-                    &clock::present(),
+                    &clock::day_at(&chrono::Local::now()),
                 ),
             )
         },
@@ -1060,6 +1060,20 @@ fn with_material(mut messages: Vec<Turn>, material: &str) -> Vec<Turn> {
     }
 
     messages
+}
+
+/// The prompt for a question asked at `now`: the day in the instructions, which
+/// the engine then reads once a day, and the time after the question.
+fn asked_at(
+    tier: crate::probe::Tier,
+    mut messages: Vec<Turn>,
+    now: &chrono::DateTime<chrono::Local>,
+) -> Vec<Message> {
+    if let Some(question) = messages.iter_mut().rfind(|turn| turn.role == Role::User) {
+        question.content = format!("{}\n\n{}", question.content, clock::time_at(now));
+    }
+
+    adapter::Adapter::for_tier(tier).assemble(messages, &clock::day_at(now))
 }
 
 /// Ask the local model to answer the conversation so far.
@@ -1293,8 +1307,7 @@ pub async fn ask_agent<R: Runtime>(
         None => (messages, false, None),
     };
 
-    let conversation =
-        adapter::Adapter::for_tier(engine.tier()).assemble(messages, &clock::present());
+    let conversation = asked_at(engine.tier(), messages, &chrono::Local::now());
 
     // A question that arrives with its facts needs no lookup, so the tools are
     // not offered: Qwen3 1.7B called one instead of writing the standup, and the
@@ -1368,7 +1381,7 @@ pub(crate) async fn answer_for_bench(
         None => (messages, false),
     };
 
-    let conversation = adapter::Adapter::for_tier(tier).assemble(messages, &clock::present());
+    let conversation = asked_at(tier, messages, &chrono::Local::now());
 
     respond_offering(
         client,
@@ -1396,7 +1409,7 @@ pub(crate) fn items_request(
                     role: Role::User,
                     content: prompt,
                 }],
-                &clock::present(),
+                &clock::day_at(&chrono::Local::now()),
             ),
         )
     }
@@ -1413,7 +1426,7 @@ fn turn(role: Role, content: &str) -> Turn {
 
 /// A stand-in for the clock, so the prompt tests do not depend on the date.
 #[cfg(test)]
-pub(crate) const PRESENT: &str = "The current date and time is 14:32 on Thursday 20 August 2026.";
+pub(crate) const PRESENT: &str = "Today is Thursday 20 August 2026.";
 
 #[cfg(test)]
 mod tests {
@@ -1674,6 +1687,33 @@ mod tests {
         assert_eq!(
             first[0].content, second[0].content,
             "two turns of the same conversation must share a prefix, byte for byte"
+        );
+    }
+
+    /// The other half of that bargain: a minute that passes between two
+    /// questions must not change anything before the question.
+    #[test]
+    fn a_passing_minute_changes_only_the_end_of_the_question() {
+        use chrono::TimeZone;
+
+        let at = |minute| {
+            let now = chrono::Local
+                .with_ymd_and_hms(2026, 8, 20, 14, minute, 0)
+                .single()
+                .expect("an ordinary afternoon");
+
+            asked_at(
+                crate::probe::Tier::Standard,
+                vec![turn(Role::User, "What is my next meeting?")],
+                &now,
+            )
+        };
+        let (first, second) = (at(32), at(33));
+
+        assert_eq!(first[0].content, second[0].content);
+        assert_eq!(
+            second[1].content,
+            "What is my next meeting?\n\n(It is 14:33 now.)"
         );
     }
 
