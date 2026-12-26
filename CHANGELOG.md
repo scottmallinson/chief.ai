@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.29.0 (2026-12-26)
+
+### Features
+
+- **agent:** add Stop and New chat to the conversation ([3930225](https://github.com/scottmallinson/chief.ai/commit/39302251986af270f0ebb4694556e82d5982ee72))
+- **ui:** keep the rest of Chief working when one screen fails ([e30ef43](https://github.com/scottmallinson/chief.ai/commit/e30ef43802409d230faa2ec368a22f299ea5ef26))
+
+## 0.28.5 (2026-12-26)
+
+### Fixes
+
+- **agent:** lock the local model so other programs and web pages cannot use it ([aae43ae](https://github.com/scottmallinson/chief.ai/commit/aae43ae01b0831d8677ebf3579471c4d34f7acdb))
+
 ## 0.28.4 (2026-12-25)
 
 ### Fixes
