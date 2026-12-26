@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.29.2 (2026-12-26)
+
+### Fixes
+
+- **agent:** look things up when the model only says it would ([20ea525](https://github.com/scottmallinson/chief.ai/commit/20ea52500b0e3cec9604aef873d27315de7664ad))
+
 ## 0.29.1 (2026-12-26)
 
 ### Fixes
