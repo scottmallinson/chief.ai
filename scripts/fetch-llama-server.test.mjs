@@ -1,6 +1,16 @@
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+
 import { describe, expect, it } from 'vitest';
 
-import { BACKENDS, DEFAULT_BACKEND, assetsFor } from './fetch-llama-server.mjs';
+import {
+  BACKENDS,
+  DEFAULT_BACKEND,
+  FINGERPRINTS,
+  assetsFor,
+  verify,
+} from './fetch-llama-server.mjs';
 
 /** Every platform the fetch script maps a Rust triple to. */
 const PLATFORMS = [
@@ -67,5 +77,36 @@ describe('assetsFor', () => {
 
   it('refuses a platform it does not know', () => {
     expect(() => assetsFor('freebsd-x64', 'cpu', 'b1')).toThrow(/no llama.cpp build/);
+  });
+});
+
+describe('the fingerprints', () => {
+  it('cover every archive this script can fetch, at the pinned build', () => {
+    for (const backend of BACKENDS) {
+      for (const platform of PLATFORMS) {
+        let assets;
+        try {
+          assets = assetsFor(platform, backend);
+        } catch {
+          continue; // Upstream has no such build, so there is nothing to check.
+        }
+
+        for (const asset of assets) expect(FINGERPRINTS[asset], asset).toMatch(/^[0-9a-f]{64}$/);
+      }
+    }
+  });
+
+  it('stop an archive that is not the one that was published', async () => {
+    const folder = await fs.mkdtemp(path.join(os.tmpdir(), 'chief-verify-'));
+    const archive = path.join(folder, 'archive');
+    await fs.writeFile(archive, 'something else');
+
+    try {
+      const [known] = Object.keys(FINGERPRINTS);
+      await expect(verify(archive, known)).rejects.toThrow('is not the file Chief expects');
+      await expect(verify(archive, 'llama-b1-bin-new.zip')).rejects.toThrow('has no fingerprint');
+    } finally {
+      await fs.rm(folder, { recursive: true, force: true });
+    }
   });
 });

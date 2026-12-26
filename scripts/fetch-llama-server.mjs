@@ -20,8 +20,9 @@
 // `CHIEF_ENGINE_BACKEND` chooses: `gpu` (the default), `cpu` for the build
 // Chief shipped before, or `cuda` for Windows x64.
 
-import { createWriteStream } from 'node:fs';
+import { createReadStream, createWriteStream } from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import fs from 'node:fs/promises';
@@ -30,7 +31,10 @@ import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
 
-/** The llama.cpp build Chief ships. Bump deliberately, not automatically. */
+/**
+ * The llama.cpp build Chief ships. Bump deliberately, not automatically, and
+ * replace `FINGERPRINTS` below with it.
+ */
 const BUILD = 'b11454';
 
 const RELEASE = `https://github.com/ggml-org/llama.cpp/releases/download/${BUILD}`;
@@ -127,6 +131,58 @@ export function assetsFor(platform, backend = DEFAULT_BACKEND, build = BUILD) {
 }
 
 /**
+ * The SHA-256 of every archive above, for `BUILD`.
+ *
+ * What is unpacked here is run on the machine of everybody who installs Chief,
+ * and a release's files can be replaced after it is published. An archive that
+ * is not listed, or does not match, stops the build.
+ */
+export const FINGERPRINTS = {
+  'cudart-llama-bin-win-cuda-12.4-x64.zip':
+    '8c79a9b226de4b3cacfd1f83d24f962d0773be79f1e7b75c6af4ded7e32ae1d6',
+  'llama-b11454-bin-macos-arm64.tar.gz':
+    'c43f465f442752ebb55adda996653798ac23f62fcc7f8c5e6452d57d40ff34b0',
+  'llama-b11454-bin-macos-x64.tar.gz':
+    'c5cd5f7ec3236fffc9cab3f3ad46a088fbe99245d70bc43014673e3113e6a102',
+  'llama-b11454-bin-ubuntu-arm64.tar.gz':
+    'f14023248e8fe3ca2bd9427419b8091d821eeb71561678f53b9b0b84b6b49966',
+  'llama-b11454-bin-ubuntu-vulkan-arm64.tar.gz':
+    '0c22aa45957c47ed11fc39cd11c19dba6e4929eb563af0500dda42ca32bc65fe',
+  'llama-b11454-bin-ubuntu-vulkan-x64.tar.gz':
+    'c1618a98d00008e61548edef106ca9f5f7e26381e7cd85b25fdef36bbb82477a',
+  'llama-b11454-bin-ubuntu-x64.tar.gz':
+    '02c892db355f05876e4fea2d0131881c987df3349dbcea35a30d1256822d3987',
+  'llama-b11454-bin-win-cpu-arm64.zip':
+    '8b71462cabcdc7deeca023f900373a9881dfce0107c0c93e8069326b780e2951',
+  'llama-b11454-bin-win-cpu-x64.zip':
+    '41e4910dbf94d1d67bc951e3a04f5761be1953eb79c001e4aabe4ac1bccbdf6c',
+  'llama-b11454-bin-win-cuda-12.4-x64.zip':
+    '0451883f9ab809ce20f5ec2814c49d57abb920a0d015836a655a129fca9d430c',
+  'llama-b11454-bin-win-vulkan-x64.zip':
+    '1188dcca7347213db4f25f75817c9c32b25c0aa83ad81ac133e82c479f952dc7',
+};
+
+/** Stop unless `archive` is the file `name` was when its fingerprint was taken. */
+export async function verify(archive, name) {
+  const expected = FINGERPRINTS[name];
+
+  if (expected === undefined) {
+    throw new Error(`${name} has no fingerprint in FINGERPRINTS, so it cannot be checked.`);
+  }
+
+  const hash = createHash('sha256');
+  await pipeline(createReadStream(archive), hash);
+  const found = hash.digest('hex');
+
+  if (found !== expected) {
+    throw new Error(
+      `${name} is not the file Chief expects, so it was not unpacked. ` +
+        `Expected SHA-256 ${expected}, found ${found}.`,
+    );
+  }
+}
+
+/**
  * The Rust triples we can fetch an engine for, and the asset key each one
  * wants.
  *
@@ -204,7 +260,13 @@ async function download(url, destination) {
   await pipeline(Readable.fromWeb(response.body), createWriteStream(destination));
 }
 
-/** Build a macOS 12-compatible server without the unavailable Accelerate BLAS backend. */
+/**
+ * Build a macOS 12-compatible server without the unavailable Accelerate BLAS
+ * backend.
+ *
+ * The source has no fingerprint: GitHub makes that archive on request and does
+ * not promise the same bytes twice. It is only ever built for this machine.
+ */
 async function buildMacos12Server(scratch) {
   const sourceArchive = path.join(scratch, `${BUILD}.tar.gz`);
   await download(
@@ -324,6 +386,7 @@ async function main() {
       for (const asset of assets) {
         const archive = path.join(scratch, asset);
         await download(`${RELEASE}/${asset}`, archive);
+        await verify(archive, asset);
         unpack(archive, unpacked);
       }
 

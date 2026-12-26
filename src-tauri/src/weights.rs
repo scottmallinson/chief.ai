@@ -42,6 +42,10 @@ pub struct Model {
     /// Where the weights come from. Pinned to a revision rather than a branch,
     /// so the file Chief downloads today is the file it downloaded yesterday.
     pub source: &'static str,
+    /// The SHA-256 of that file, as the host publishes it. What arrives has to
+    /// be this exact file: the one Chief was measured with, all of it, and
+    /// nothing anybody put in its place.
+    pub sha256: &'static str,
     /// Roughly what it holds once loaded, in mebibytes: the weights plus a
     /// working KV cache. Shown to the user before a download starts, because
     /// "2 GB" is the number they need and "Q4_K_M" is not.
@@ -128,6 +132,7 @@ pub const GEMMA: Model = Model {
     quantisation: "Q4_K_M",
     file_name: "google_gemma-4-E2B-it-Q4_K_M.gguf",
     source: "https://huggingface.co/bartowski/google_gemma-4-E2B-it-GGUF/resolve/81012ba3538e061d5ee003f11f25335b17f82e2d/google_gemma-4-E2B-it-Q4_K_M.gguf",
+    sha256: "923c4c86177d2ee173a7f5b4fa3d0ac65f5962ab15e6d6a5bc250aec4fd7bf7e",
     approx_resident_mb: 3600,
     weights_mb: 3302,
     layers: 15,
@@ -145,6 +150,7 @@ pub const EMBEDDER: Model = Model {
     quantisation: "Q8_0",
     file_name: "embeddinggemma-2-Q8_0.gguf",
     source: "https://huggingface.co/ggml-org/embeddinggemma-2-GGUF/resolve/58faf90940886df2d62be555c8765d00dac362c5/embeddinggemma-2-Q8_0.gguf",
+    sha256: "2188ac1deca4b77dffefd603c2776a9d76d9d74ec01841392982ebb840b09135",
     approx_resident_mb: 320,
     weights_mb: 296,
     // An embedding model keeps no cache between requests, so there is no
@@ -175,11 +181,6 @@ pub const fn for_tier(_tier: Tier) -> Model {
 
 /// The only host these weights are ever fetched from.
 const SOURCE_HOST: &str = "huggingface.co";
-
-/// Every GGUF file starts with these four bytes. Checking them catches the
-/// classic failure — an error page, a login wall or a truncated transfer saved
-/// under the model's name — before the engine tries to load it.
-const GGUF_MAGIC: &[u8; 4] = b"GGUF";
 
 /// The folder inside the app's data directory that holds models.
 const FOLDER: &str = "models";
@@ -213,7 +214,9 @@ pub enum Error {
         #[source]
         source: std::io::Error,
     },
-    #[error("the downloaded file is not a model. Try the download again.")]
+    #[error(
+        "what arrived is not the model Chief asked for, so it was deleted. Try the download again."
+    )]
     NotAModel,
 }
 
@@ -291,7 +294,7 @@ where
         .build()
         .map_err(|error| Error::Transport(error.to_string()))?;
 
-    fetch(&http, url, destination, &mut on_progress).await
+    fetch(&http, url, model.sha256, destination, &mut on_progress).await
 }
 
 /// How long a download may go without a byte arriving.
@@ -301,6 +304,7 @@ const STALLED: std::time::Duration = std::time::Duration::from_secs(60);
 async fn fetch<F>(
     http: &reqwest::Client,
     url: reqwest::Url,
+    sha256: &str,
     destination: &Path,
     on_progress: &mut F,
 ) -> Result<(), Error>
@@ -342,7 +346,7 @@ where
     // nothing past the end to send, so asking for it is refused, and it would be
     // refused again on every retry for as long as the file was there.
     if already > 0 && status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
-        return keep(&partial, destination, already, already, on_progress).await;
+        return keep(&partial, sha256, destination, already, already, on_progress).await;
     }
 
     if !status.is_success() {
@@ -401,12 +405,18 @@ where
         .map_err(|source| storage(&partial, source))?;
     drop(file);
 
-    keep(&partial, destination, completed, total, on_progress).await
+    keep(&partial, sha256, destination, completed, total, on_progress).await
 }
 
-/// Check that a whole file is a model and put it where the engine looks.
+/// Check that a whole file is the one asked for and put it where the engine
+/// looks.
+///
+/// The file is read back rather than checked as it arrives, so a download that
+/// was resumed, or one that only needed this step, is checked the same way and
+/// what is checked is what reached the disk.
 async fn keep<F>(
     partial: &Path,
+    sha256: &str,
     destination: &Path,
     completed: u64,
     total: u64,
@@ -421,7 +431,7 @@ where
         total,
     });
 
-    if !looks_like_a_model(partial).await? {
+    if fingerprint(partial).await? != sha256 {
         // Keeping it would poison the resume: the next attempt would append to
         // whatever this is instead of fetching the model.
         let _ = tokio::fs::remove_file(partial).await;
@@ -445,21 +455,35 @@ where
 /// How much has to arrive before the screen is told about it again.
 const REPORT_EVERY: u64 = 4 * 1024 * 1024;
 
-/// Does this file start like a GGUF model?
-async fn looks_like_a_model(path: &Path) -> Result<bool, Error> {
-    use tokio::io::AsyncReadExt;
+/// The SHA-256 of a file, in the lower-case hex the model host uses.
+async fn fingerprint(path: &Path) -> Result<String, Error> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
 
-    let mut file = tokio::fs::File::open(path)
-        .await
-        .map_err(|source| storage(path, source))?;
+    let file = path.to_path_buf();
+    // Seconds of work on a few gigabytes, so not on a thread the window needs.
+    let read = tokio::task::spawn_blocking(move || {
+        let mut file = std::fs::File::open(file)?;
+        let mut hasher = Sha256::new();
+        let mut piece = vec![0_u8; 1024 * 1024];
 
-    let mut magic = [0_u8; 4];
-    match file.read_exact(&mut magic).await {
-        Ok(_) => Ok(&magic == GGUF_MAGIC),
-        // Too short to be a model, which is an answer rather than a failure.
-        Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => Ok(false),
-        Err(source) => Err(storage(path, source)),
-    }
+        loop {
+            match file.read(&mut piece)? {
+                0 => break,
+                read => hasher.update(&piece[..read]),
+            }
+        }
+
+        Ok(hasher
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect())
+    })
+    .await
+    .unwrap_or_else(|stopped| Err(std::io::Error::other(stopped)));
+
+    read.map_err(|source| storage(path, source))
 }
 
 fn storage(path: &Path, source: std::io::Error) -> Error {
@@ -595,34 +619,91 @@ mod tests {
         assert!(partial.to_string_lossy().ends_with(".part"));
     }
 
+    /// What `fetch` does with a host that sends `body`, given what an earlier
+    /// attempt left behind: the outcome, the finished file, and the part file.
+    async fn fetched(
+        name: &str,
+        left_over: Option<&[u8]>,
+        response: (&'static str, String),
+        sha256: &str,
+    ) -> (Result<(), Error>, Option<Vec<u8>>, bool) {
+        let root = std::env::temp_dir().join(format!("chief-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&root).expect("a scratch folder");
+        let destination = root.join("model.gguf");
+        let partial = part_path(&destination);
+        if let Some(bytes) = left_over {
+            std::fs::write(&partial, bytes).expect("a part file");
+        }
+
+        let (host, _server) = crate::llama::test_support::serve(vec![response]);
+        let outcome = fetch(
+            &reqwest::Client::new(),
+            reqwest::Url::parse(&host).expect("a URL"),
+            sha256,
+            &destination,
+            &mut |_| {},
+        )
+        .await;
+
+        let kept = std::fs::read(&destination).ok();
+        let part_left = partial.exists();
+        let _ = std::fs::remove_dir_all(&root);
+
+        (outcome, kept, part_left)
+    }
+
+    /// `sha256sum` of "GGUF and the rest".
+    const WHOLE: &str = "166f1a315a7c541a4ee98b4912d6e43b2e277110a730ffb1c7513b2eed1fed96";
+
     #[tokio::test]
-    async fn recognises_a_model_by_its_magic_bytes() {
-        let dir = std::env::temp_dir().join(format!("chief-magic-{}", std::process::id()));
-        tokio::fs::create_dir_all(&dir)
-            .await
-            .expect("should create");
+    async fn keeps_the_file_it_asked_for() {
+        let sent = ("HTTP/1.1 200 OK", "GGUF and the rest".to_string());
+        let (outcome, kept, part_left) = fetched("whole", None, sent, WHOLE).await;
 
-        let model = dir.join("model.gguf");
-        tokio::fs::write(&model, b"GGUF\0\0\0\x03")
-            .await
-            .expect("should write");
-        assert!(looks_like_a_model(&model).await.expect("should read"));
+        outcome.expect("this is the file");
+        assert_eq!(kept.as_deref(), Some(&b"GGUF and the rest"[..]));
+        assert!(!part_left);
+    }
 
-        // What a login wall or an error page looks like on disk.
-        let html = dir.join("not-a-model.gguf");
-        tokio::fs::write(&html, b"<!doctype html><title>Sign in</title>")
-            .await
-            .expect("should write");
-        assert!(!looks_like_a_model(&html).await.expect("should read"));
+    /// Looking like a model is not enough. A file swapped at the host, or on
+    /// the way, or damaged on the disk, starts with the right four bytes too.
+    #[tokio::test]
+    async fn refuses_a_model_that_is_not_the_one_it_asked_for() {
+        let swapped = ("HTTP/1.1 200 OK", "GGUF and something else".to_string());
+        let (outcome, kept, part_left) = fetched("swapped", None, swapped, WHOLE).await;
 
-        // And a transfer that stopped almost immediately.
-        let stub = dir.join("truncated.gguf");
-        tokio::fs::write(&stub, b"GG").await.expect("should write");
-        assert!(!looks_like_a_model(&stub).await.expect("should read"));
+        assert!(matches!(outcome, Err(Error::NotAModel)), "{outcome:?}");
+        assert_eq!(kept, None, "the engine must never be given it");
+        assert!(!part_left, "the next attempt would add to it");
+    }
 
-        tokio::fs::remove_dir_all(&dir)
-            .await
-            .expect("should clean up");
+    /// The bytes that arrived now can be right and the ones from last time not.
+    #[tokio::test]
+    async fn checks_what_an_earlier_attempt_left_as_well_as_what_arrived() {
+        let rest = || ("HTTP/1.1 206 Partial Content", " the rest".to_string());
+
+        let (outcome, kept, _) = fetched("resumed", Some(b"GGUF and"), rest(), WHOLE).await;
+        outcome.expect("the two halves make the file");
+        assert_eq!(kept.as_deref(), Some(&b"GGUF and the rest"[..]));
+
+        let (outcome, kept, _) = fetched("damaged", Some(b"GGUF xxx"), rest(), WHOLE).await;
+        assert!(matches!(outcome, Err(Error::NotAModel)), "{outcome:?}");
+        assert_eq!(kept, None);
+    }
+
+    #[test]
+    fn every_model_carries_a_whole_fingerprint() {
+        for model in CATALOGUE {
+            assert!(
+                model.sha256.len() == 64
+                    && model
+                        .sha256
+                        .bytes()
+                        .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')),
+                "{} could never be matched",
+                model.name
+            );
+        }
     }
 
     #[test]
@@ -723,10 +804,6 @@ mod tests {
             "the resumed download should have added to the part file"
         );
         assert!(
-            looks_like_a_model(&destination).await.expect("should read"),
-            "what arrived should be a GGUF model, not a login wall"
-        );
-        assert!(
             !partial.exists(),
             "the part file should have been renamed into place"
         );
@@ -738,7 +815,7 @@ mod tests {
 
     /// X2: a part file that is not the model must never be renamed into place.
     ///
-    /// This is the failure the magic check exists for — a login wall, an error
+    /// This is a failure the fingerprint exists for — a login wall, an error
     /// page or a truncated transfer saved under the model's name, and handed to
     /// the engine, which fails in a much less obvious way. Like the test above
     /// it needs the real host, because the resume is the path being proved; but
@@ -814,27 +891,11 @@ mod tests {
     /// retry until somebody found the `.part` file and deleted it.
     #[tokio::test]
     async fn a_download_that_only_needed_its_last_step_is_finished() {
-        let root = std::env::temp_dir().join(format!("chief-weights-{}", std::process::id()));
-        std::fs::create_dir_all(&root).expect("a scratch folder");
-        let destination = root.join("model.gguf");
-        std::fs::write(part_path(&destination), b"GGUF and the rest").expect("a whole part");
+        let refused = ("HTTP/1.1 416 Range Not Satisfiable", String::new());
+        let (outcome, kept, _) =
+            fetched("last-step", Some(b"GGUF and the rest"), refused, WHOLE).await;
 
-        let (host, _server) = crate::llama::test_support::serve(vec![(
-            "HTTP/1.1 416 Range Not Satisfiable",
-            String::new(),
-        )]);
-        let done = fetch(
-            &reqwest::Client::new(),
-            reqwest::Url::parse(&host).expect("a URL"),
-            &destination,
-            &mut |_| {},
-        )
-        .await;
-
-        let kept = std::fs::read(&destination).ok();
-        let _ = std::fs::remove_dir_all(&root);
-
-        done.expect("nothing was left to download");
+        outcome.expect("nothing was left to download");
         assert_eq!(kept.as_deref(), Some(&b"GGUF and the rest"[..]));
     }
 }
