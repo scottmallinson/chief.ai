@@ -517,12 +517,18 @@ calling the model at all.
 
 ## Telling the model what day it is
 
-`src-tauri/src/clock.rs` prefixes every question with the current local date and time.
+`src-tauri/src/clock.rs` puts the current local date in the instructions and the time after the question.
 
 - A model has no clock: asked what shipped "last week" it answers against whenever its training data
   ended. The prompt therefore states today's date and spells out the ranges — this week, last week,
   the last 7 days, this month — because a 3B model does not do date arithmetic reliably.
 - The clock read is `Local`, not UTC: "today" means the user's today.
+- **The time goes last because the engine rereads everything after the first word that changed.** With
+  the minute in the instructions, every question reread the dates, the tools and the conversation.
+  Moving it cut the reading for a follow-up from 828 tokens to 452, and the wait for its first word
+  from 10.7 s to 5.5 s on the 8 GB CPU machine. The
+  sentence saying the time comes with the question has to stay: without it Gemma 4 E2B answered "What
+  time is it?" with "I do not have access to the current time" six times out of six.
 - It is worked out per question, so an app left open overnight does not still think it is yesterday.
 - `describe` is generic over the time zone, so the ranges are tested at a fixed offset rather than
   against whatever clock the test machine keeps.

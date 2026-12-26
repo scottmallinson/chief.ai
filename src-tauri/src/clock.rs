@@ -17,10 +17,24 @@ use chrono::{DateTime, Datelike, Days, Local, NaiveDate, TimeZone};
 /// looking at their own work, and it matches ISO-8601.
 const DAYS_IN_WEEK: u64 = 7;
 
-/// How the present is described on the **chat** path: the clock, and the
-/// ranges a relative question has to be resolved against.
-pub fn present() -> String {
-    describe(&Local::now())
+/// The day a **chat** question is asked on, and the ranges a relative question
+/// has to be resolved against.
+///
+/// Leaves out the time on purpose. This goes in front of the tools and the
+/// conversation, and the engine reads again everything after the first word that
+/// changed, so a minute here cost every question about 300 words of reading.
+/// The time goes at the end of the question instead: see [`time_at`].
+///
+/// It says where the time is because Gemma 4 E2B needs telling: without that
+/// sentence it answered "What time is it?" with "I do not have access to the
+/// current time", with the time on the line below the question.
+pub fn day_at(now: &DateTime<Local>) -> String {
+    describe(now)
+}
+
+/// The time a question is asked at, to go after the question.
+pub fn time_at(now: &DateTime<Local>) -> String {
+    time(now)
 }
 
 /// How the present is described to a **brief**: the clock, and nothing else.
@@ -60,7 +74,14 @@ where
     )
 }
 
-/// Describe `now` as a block of facts the model can quote from.
+fn time<Tz: TimeZone>(now: &DateTime<Tz>) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    format!("(It is {} now.)", now.format("%H:%M"))
+}
+
+/// Describe the day of `now` as a block of facts the model can quote from.
 ///
 /// Generic over the time zone, for the same reason [`stamp`] is.
 fn describe<Tz: TimeZone>(now: &DateTime<Tz>) -> String
@@ -73,7 +94,7 @@ where
     let next_monday = monday + Days::new(DAYS_IN_WEEK);
 
     format!(
-        "{stamp}
+        "Today is {day}. The time now is given with each question.
 
 Resolve every relative date the user mentions against this list, in the user's \
 local time. Dates are ISO-8601 (YYYY-MM-DD). Never work a date out from memory, \
@@ -88,7 +109,7 @@ and never answer with a date that is not derived from these:
 - this month: {month_start} to {month_end}
 
 Anything dated later than {today} has not happened yet.",
-        stamp = stamp(now),
+        day = now.format("%A %-d %B %Y (UTC%:z)"),
         weekday = today.format("%A"),
         yesterday = today - Days::new(1),
         tomorrow = today + Days::new(1),
@@ -180,18 +201,28 @@ mod tests {
     fn the_chat_path_still_gets_the_ranges() {
         let described = describe(&thursday());
 
-        assert!(described.contains(&stamp(&thursday())), "{described}");
         assert!(described.contains("- today: 2026-08-20"), "{described}");
     }
 
     #[test]
-    fn states_the_time_in_the_users_own_offset() {
+    fn states_the_day_in_the_users_own_offset() {
         let described = describe(&thursday());
 
         assert!(
-            described.contains("14:32 on Thursday 20 August 2026 (UTC+02:00)"),
+            described.contains("Today is Thursday 20 August 2026 (UTC+02:00)"),
             "got {described}"
         );
+    }
+
+    /// What lets the engine keep what it has read from one question to the next.
+    #[test]
+    fn the_day_reads_the_same_all_day() {
+        assert_eq!(
+            describe(&at(2026, 8, 20, 0, 0)),
+            describe(&at(2026, 8, 20, 23, 59))
+        );
+        assert_eq!(time(&thursday()), "(It is 14:32 now.)");
+        assert!(describe(&thursday()).contains("The time now is given with each question."));
     }
 
     #[test]
@@ -315,12 +346,9 @@ mod tests {
     fn reads_the_machines_own_clock() {
         // Only that it produces something shaped right — the value is whatever
         // day it happens to be.
-        let described = present();
+        let described = day_at(&Local::now());
 
-        assert!(
-            described.starts_with("The current date and time is "),
-            "{described}"
-        );
+        assert!(described.starts_with("Today is "), "{described}");
         assert!(described.contains("- today: "), "{described}");
     }
 
