@@ -530,6 +530,12 @@ calling the model at all.
   sentence saying the time comes with the question has to stay: without it Gemma 4 E2B answered "What
   time is it?" with "I do not have access to the current time" six times out of six.
 - It is worked out per question, so an app left open overnight does not still think it is yesterday.
+- **Which of today's meetings is on, over or next is worked out in code** (`meeting_facts.rs`). Given
+  the list and the time, Gemma 4 E2B named the first meeting of the day as the next one, and told in a
+  sentence it still called the meeting under way "next". So today's meetings go to it in groups
+  (`finished_today`, `in_progress_now`, `still_to_come`), an empty group says so in words, and
+  `next_meeting` gives the wait but not the start: with both in front of it the model did the sum again
+  and turned 50 minutes into 40. Tomorrow and the week stay one list under `events`.
 - `describe` is generic over the time zone, so the ranges are tested at a fixed offset rather than
   against whatever clock the test machine keeps.
 

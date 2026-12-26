@@ -5,9 +5,13 @@
 //! So the sums are done here and handed to the model as short sentences it can read out, the way
 //! the items view hands over dates. An end that equals the next start is back to back, not a
 //! clash. Nothing here asks a model anything.
+//!
+//! "What is my next meeting?" is the same kind of sum. Given a list and the time, Gemma 4 E2B
+//! named the first meeting of the day, or the one already under way, so today's meetings are
+//! sorted here by where the day has got to ([`day_so_far`]).
 
 use chrono::{NaiveDateTime, Timelike};
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 
 /// A meeting with a start and an end, in minutes since midnight of its own day.
 struct Slot<'a> {
@@ -39,6 +43,104 @@ fn length(total: i64) -> String {
         (h, m) if tenths(m) => format!("{h}.5 hours ({total} minutes)"),
         (h, m) => format!("{} hours {m} minutes ({total} minutes)", h),
     }
+}
+
+/// How long until something, in the words a person would use.
+fn wait(total: i64) -> String {
+    let count = |n: i64, unit: &str| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
+    match (total / 60, total % 60) {
+        (0, m) => count(m, "minute"),
+        (h, 0) => count(h, "hour"),
+        (h, m) => format!("{} {}", count(h, "hour"), count(m, "minute")),
+    }
+}
+
+/// Today's meetings, sorted into `finished_today`, `in_progress_now` and `still_to_come`, with the
+/// `next_meeting` named. Nothing when no meeting has a time.
+///
+/// Each part of this was measured on Gemma 4 E2B. Groups, because with one list and a status on
+/// each meeting it still called the meeting under way "next". An empty group says so in words,
+/// because an empty list was read as no answer and the whole day was listed instead. And
+/// `next_meeting` leaves out the time it starts: with both the start and the wait in front of it
+/// the model did the sum itself, and turned 50 minutes into 40.
+#[must_use]
+pub fn day_so_far(events: &[Value], now: NaiveDateTime) -> Option<Map<String, Value>> {
+    let (mut finished, mut current, mut later, mut untimed) = (vec![], vec![], vec![], vec![]);
+    let mut next: Option<(NaiveDateTime, Vec<&str>)> = None;
+
+    for event in events {
+        let time = |key: &str| read_time(event.get(key)?.as_str()?);
+        let all_day = event.get("all_day").and_then(Value::as_bool) == Some(true);
+        let (Some(start), Some(end), false) = (time("start"), time("end"), all_day) else {
+            untimed.push(event.clone());
+            continue;
+        };
+
+        // The date is today's on nearly every one, and is only more to read. A meeting that
+        // starts or ends on another day keeps it.
+        let mut entry = event.clone();
+        for (key, at) in [("start", start), ("end", end)] {
+            if at.date() == now.date() {
+                entry[key] = json!(clock(at));
+            }
+        }
+
+        if end <= now {
+            finished.push(entry);
+        } else if start <= now {
+            current.push(entry);
+        } else {
+            let subject = event.get("subject").and_then(Value::as_str);
+            let subject = subject.unwrap_or("a meeting with no title");
+            match &mut next {
+                Some((first, _)) if *first < start => {}
+                // Two that start together are both next: naming one would hide the other.
+                Some((first, subjects)) if *first == start => subjects.push(subject),
+                _ => next = Some((start, vec![subject])),
+            }
+            later.push(entry);
+        }
+    }
+
+    if untimed.len() == events.len() {
+        return None;
+    }
+
+    let group = |meetings: Vec<Value>, none: &str| {
+        if meetings.is_empty() {
+            json!(none)
+        } else {
+            Value::Array(meetings)
+        }
+    };
+    let none_left = "none, no meeting is left to start today";
+
+    let mut day = Map::new();
+    day.insert(
+        "finished_today".to_string(),
+        group(finished, "none, no meeting has finished yet today"),
+    );
+    day.insert(
+        "in_progress_now".to_string(),
+        group(current, "none, no meeting is in progress"),
+    );
+    day.insert(
+        "next_meeting".to_string(),
+        next.map_or_else(
+            || json!(none_left),
+            |(start, subjects)| {
+                json!({
+                    "subject": subjects.join(" and "),
+                    "starts_in": wait(minutes(now, start)),
+                })
+            },
+        ),
+    );
+    day.insert("still_to_come".to_string(), group(later, none_left));
+    if !untimed.is_empty() {
+        day.insert("all_day".to_string(), Value::Array(untimed));
+    }
+    Some(day)
 }
 
 /// Sentences about the day's timed meetings, or none when there are fewer than two to say
@@ -192,5 +294,98 @@ mod tests {
         ]);
         assert!(facts(&events).is_empty());
         assert!(facts(&json!({})).is_empty());
+    }
+
+    fn day(events: &[Value], time: &str) -> Value {
+        let now = read_time(&format!("2026-12-10T{time}:00")).expect("a time");
+        Value::Object(day_so_far(events, now).expect("a day"))
+    }
+
+    fn subjects(group: &Value) -> Vec<&str> {
+        group
+            .as_array()
+            .map(|list| list.iter().filter_map(|e| e["subject"].as_str()).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn the_next_meeting_is_never_the_one_under_way_or_already_over() {
+        let events = [
+            event("Standup", "09:00", "09:15"),
+            event("Planning", "10:00", "11:00"),
+            event("Review", "14:00", "15:00"),
+        ];
+
+        let during = day(&events, "10:20");
+        assert_eq!(subjects(&during["finished_today"]), ["Standup"]);
+        assert_eq!(subjects(&during["in_progress_now"]), ["Planning"]);
+        assert_eq!(subjects(&during["still_to_come"]), ["Review"]);
+        assert_eq!(
+            during["next_meeting"],
+            json!({ "subject": "Review", "starts_in": "3 hours 40 minutes" })
+        );
+
+        // An end that equals now is over, and a start that equals it is under way.
+        let edge = day(&events, "11:00");
+        assert_eq!(subjects(&edge["finished_today"]), ["Standup", "Planning"]);
+        assert_eq!(edge["next_meeting"]["starts_in"], "3 hours");
+        assert_eq!(
+            subjects(&day(&events, "14:00")["in_progress_now"]),
+            ["Review"]
+        );
+    }
+
+    #[test]
+    fn an_empty_group_says_so_in_words() {
+        let events = [event("Standup", "09:00", "09:15")];
+        let before = day(&events, "08:00");
+        assert_eq!(
+            before["finished_today"],
+            "none, no meeting has finished yet today"
+        );
+        assert_eq!(before["in_progress_now"], "none, no meeting is in progress");
+        let after = day(&events, "10:00");
+        assert_eq!(
+            after["next_meeting"],
+            "none, no meeting is left to start today"
+        );
+        assert_eq!(after["still_to_come"], after["next_meeting"]);
+    }
+
+    #[test]
+    fn two_at_once_are_both_named() {
+        let events = [
+            event("Offsite", "09:00", "12:00"),
+            event("Call", "09:30", "10:00"),
+            event("Interview", "13:00", "13:30"),
+            event("Demo", "13:00", "14:00"),
+        ];
+        let said = day(&events, "09:45");
+        assert_eq!(subjects(&said["in_progress_now"]), ["Offsite", "Call"]);
+        assert_eq!(said["next_meeting"]["subject"], "Interview and Demo");
+    }
+
+    #[test]
+    fn times_are_short_unless_they_fall_on_another_day() {
+        let events = [
+            json!({ "subject": "On call", "start": "2026-12-10T09:00:00", "end": "2026-12-11T09:00:00" }),
+        ];
+        let entry = &day(&events, "10:00")["in_progress_now"][0];
+        assert_eq!(entry["start"], "09:00");
+        assert_eq!(entry["end"], "2026-12-11T09:00:00");
+    }
+
+    #[test]
+    fn an_all_day_event_is_never_a_meeting_and_never_lost() {
+        let holiday = json!({ "subject": "Bank holiday", "start": "2026-12-10T00:00:00", "end": "2026-12-11T00:00:00", "all_day": true });
+        let said = day(
+            &[holiday.clone(), event("Standup", "09:00", "09:15")],
+            "10:00",
+        );
+        assert_eq!(subjects(&said["all_day"]), ["Bank holiday"]);
+        assert_eq!(subjects(&said["finished_today"]), ["Standup"]);
+        let now = read_time("2026-12-10T10:00:00").expect("a time");
+        assert!(day_so_far(&[holiday], now).is_none());
+        assert!(day_so_far(&[], now).is_none());
     }
 }

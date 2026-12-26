@@ -870,19 +870,36 @@ pub(crate) async fn fetch_calendar(
     }
 
     events.sort_by(|one, other| one["start"].as_str().cmp(&other["start"].as_str()));
-    let events = Value::Array(events);
+    Ok(calendar_result(
+        &Value::Array(events),
+        &accounts,
+        matches!(range, Range::Today).then(|| chrono::Local::now().naive_local()),
+    ))
+}
 
-    let mut result = json!({
-        "events": events,
-        "count": events.as_array().map_or(0, Vec::len),
-        "accounts": accounts,
-    });
-    // The sums are done here, not by the model: overlaps, gaps and time in meetings.
-    let facts = crate::meeting_facts::facts(&events);
+/// The calendar as the model reads it, with the sums done here rather than by the model: overlaps,
+/// gaps and time in meetings, and, when `now` is given because the meetings are today's, which are
+/// over, which is on and which is next.
+fn calendar_result(
+    events: &Value,
+    accounts: &[Value],
+    now: Option<chrono::NaiveDateTime>,
+) -> Value {
+    let list = events.as_array().map_or(&[][..], Vec::as_slice);
+    let mut result = json!({ "count": list.len(), "accounts": accounts });
+    let facts = crate::meeting_facts::facts(events);
     if !facts.is_empty() {
         result["facts"] = json!(facts);
     }
-    Ok(result)
+    match now.and_then(|now| crate::meeting_facts::day_so_far(list, now)) {
+        Some(day) => {
+            for (group, meetings) in day {
+                result[group] = meetings;
+            }
+        }
+        None => result["events"] = events.clone(),
+    }
+    result
 }
 
 /// Read the user's inbox with their own token.
@@ -992,6 +1009,33 @@ mod tests {
             "updated_at": "2026-08-19T14:00:00Z"
         }]
     }"#;
+
+    /// Only today has a meeting under way. Tomorrow's and the week's stay one
+    /// list, and so does a day with nothing timed in it.
+    #[test]
+    fn only_todays_calendar_is_sorted_by_where_the_day_has_got_to() {
+        let events = json!([
+            { "subject": "Planning", "start": "2026-12-10T10:00:00", "end": "2026-12-10T11:00:00" },
+            { "subject": "Review", "start": "2026-12-10T14:00:00", "end": "2026-12-10T15:00:00" },
+        ]);
+        let now = chrono::NaiveDate::from_ymd_opt(2026, 12, 10)
+            .and_then(|day| day.and_hms_opt(10, 20, 0));
+
+        let today = calendar_result(&events, &[], now);
+        assert_eq!(today["in_progress_now"][0]["subject"], "Planning");
+        assert_eq!(today["next_meeting"]["subject"], "Review");
+        assert_eq!(today["count"], 2);
+        assert!(today.get("events").is_none(), "{today}");
+        assert!(today["facts"].is_array(), "{today}");
+
+        let tomorrow = calendar_result(&events, &[], None);
+        assert_eq!(tomorrow["events"], events);
+        assert!(tomorrow.get("next_meeting").is_none(), "{tomorrow}");
+
+        let free = calendar_result(&json!([]), &[], now);
+        assert_eq!(free["events"], json!([]));
+        assert_eq!(free["count"], 0);
+    }
 
     /// The model reads the period out of the question; the code only keeps it
     /// sane. A missing, malformed or absurd value is a week or a quarter, never
@@ -1172,7 +1216,7 @@ mod tests {
             &call("fetch_calendar", json!({ "range": "today" })),
         )
         .await;
-        let events = result["events"]
+        let events = result["finished_today"]
             .as_array()
             .unwrap_or_else(|| panic!("expected a list, got {result}"));
 
