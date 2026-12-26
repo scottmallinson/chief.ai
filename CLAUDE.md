@@ -1016,9 +1016,13 @@ and waits until it can answer.
   download lands in a `.part` file beside the destination and a retry sends a `Range` header. A host
   that ignores the range answers 200 rather than 206, and the part file is started over rather than
   appended to.
-- The finished file is checked for GGUF's magic bytes before it is renamed into place. A login wall,
-  an error page or a truncated transfer saved under the model's name would otherwise be handed to
-  the engine, which would fail in a much less obvious way.
+- The finished file must match the **SHA-256** pinned beside its address (`Model::sha256`) before it
+  is renamed into place. It is read back off the disk rather than hashed as it arrives, so a resumed
+  download is checked whole. A login wall, a truncated transfer and a swapped file all fail the same
+  way, and the part file is deleted, because the next attempt would otherwise append to it. A model
+  already on disk from an earlier version is not checked again. The engine's archives are held to the
+  same rule by `FINGERPRINTS` in `scripts/fetch-llama-server.mjs`, so moving the pinned build means
+  replacing that table.
 - Progress is reported every few megabytes, not every chunk: a progress event per packet is
   thousands a second and tells the user nothing more.
 
