@@ -1057,7 +1057,10 @@ and waits until it can answer.
   port 11436 and registers its address once it answers `/health`; `router::configured` reads that.
   With no weights, no server binary or a server that will not start the router is simply off and
   the tool loop runs as before. `CHIEF_ROUTER=off` switches it off by name; `CHIEF_ROUTER_URL`
-  still points Chief at a server of the user's own and stops `embedder` starting one.
+  still points Chief at a server of the user's own and stops `embedder` starting one. **A server that
+  has stopped is started again by the next question** (`embedder::revive`, a health check on
+  loopback, 0.3 ms); that question goes to the tool loop rather than waiting. Only one that had been
+  answering is started again, so one that cannot start is not tried every time.
 
 ## The design system
 

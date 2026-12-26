@@ -1239,6 +1239,9 @@ pub async fn ask_agent<R: Runtime>(
     // router can place has its source read here, in Rust, and the model only
     // writes it up with no tools on offer. Everything else, and every failure,
     // is the tool loop below exactly as it was.
+    if standup.is_none() {
+        crate::embedder::revive(&app).await;
+    }
     let routed = match router::configured() {
         Some(router_client) if standup.is_none() => {
             routed(&messages, &context, &router_client, |name| {
