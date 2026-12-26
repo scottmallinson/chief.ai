@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.29.4 (2026-12-26)
+
+### Fixes
+
+- **agent:** name the right next meeting ([d34c786](https://github.com/scottmallinson/chief.ai/commit/d34c786e55e7967cd161f7e636d69430dc22ff9a))
+
 ## 0.29.3 (2026-12-26)
 
 ### Performance
