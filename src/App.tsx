@@ -4,6 +4,7 @@ import { BriefList } from '@/components/BriefList';
 import { ChiefMark } from '@/components/ChiefMark';
 import { DraftEditor } from '@/components/DraftEditor';
 import { Drawer } from '@/components/Drawer';
+import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { Layout } from '@/components/Layout';
 import { ChatView } from '@/components/views/ChatView';
 import { SettingsView } from '@/components/views/SettingsView';
@@ -92,25 +93,28 @@ function App() {
           ) : undefined
         }
       >
-        {activeView === 'today' && (
-          <TodayView
-            brief={brief.brief}
-            day={brief.selected}
-            today={brief.today}
-            status={brief.status}
-            error={brief.error}
-            onWrite={brief.write}
-            onShowToday={() => brief.select(brief.today)}
-            proposals={proposals.proposals}
-            onEditProposal={(proposal) => {
-              setEditing(proposal);
-              setChatOpen(true);
-            }}
-            onProposalDismissed={proposals.forget}
-          />
-        )}
-        {activeView === 'work-log' && <WorkLogView />}
-        {activeView === 'settings' && <SettingsView />}
+        {/* Keyed, so going somewhere else is a way out of a view that failed. */}
+        <ErrorBoundary key={activeView}>
+          {activeView === 'today' && (
+            <TodayView
+              brief={brief.brief}
+              day={brief.selected}
+              today={brief.today}
+              status={brief.status}
+              error={brief.error}
+              onWrite={brief.write}
+              onShowToday={() => brief.select(brief.today)}
+              proposals={proposals.proposals}
+              onEditProposal={(proposal) => {
+                setEditing(proposal);
+                setChatOpen(true);
+              }}
+              onProposalDismissed={proposals.forget}
+            />
+          )}
+          {activeView === 'work-log' && <WorkLogView />}
+          {activeView === 'settings' && <SettingsView />}
+        </ErrorBoundary>
       </Layout>
 
       {/*
@@ -126,11 +130,13 @@ function App() {
           setEditing(null);
         }}
       >
-        {editing === null ? (
-          <ChatView chat={chat} />
-        ) : (
-          <DraftEditor proposal={editing} onSaved={proposals.reload} />
-        )}
+        <ErrorBoundary>
+          {editing === null ? (
+            <ChatView chat={chat} />
+          ) : (
+            <DraftEditor proposal={editing} onSaved={proposals.reload} />
+          )}
+        </ErrorBoundary>
       </Drawer>
     </>
   );

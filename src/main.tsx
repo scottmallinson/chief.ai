@@ -3,6 +3,7 @@ import ReactDOM from 'react-dom/client';
 
 import App from '@/App';
 import { CloseQuestion } from '@/components/CloseQuestion';
+import { ErrorBoundary } from '@/components/ErrorBoundary';
 import '@/styles/globals.css';
 
 const rootElement = document.getElementById('root');
@@ -13,7 +14,9 @@ if (!rootElement) {
 
 ReactDOM.createRoot(rootElement).render(
   <React.StrictMode>
-    <App />
+    <ErrorBoundary>
+      <App />
+    </ErrorBoundary>
     {/* Beside the app rather than inside it, so it can be asked whatever the
         app is showing — the setup screen included. */}
     <CloseQuestion />

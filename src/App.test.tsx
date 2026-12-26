@@ -64,6 +64,25 @@ describe('App', () => {
     expect(await screen.findByRole('heading', { name: 'No brief for today' })).toBeInTheDocument();
   });
 
+  it('keeps the way out working when a view cannot be drawn', async () => {
+    // React reports every caught error here, which is noise in a test about it.
+    const quiet = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    invoke.mockImplementation((command: string) =>
+      Promise.resolve(
+        command === 'todays_brief' ? { date: null, markdown: null } : answer(command, ready),
+      ),
+    );
+
+    render(<App />);
+    expect(await screen.findByRole('alert')).toHaveTextContent('could not be shown');
+
+    await userEvent.click(screen.getByRole('button', { name: 'Work Log' }));
+    expect(await screen.findByRole('heading', { level: 1, name: 'Work Log' })).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    quiet.mockRestore();
+  });
+
   it('keeps chat out of the rail, and opens it as a drawer instead', async () => {
     invoke.mockImplementation((command: string) => Promise.resolve(answer(command, ready)));
 
