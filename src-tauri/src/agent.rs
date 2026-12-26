@@ -878,6 +878,13 @@ fn provenance(standup: &intent::Standup) -> String {
         line.push_str(&format!(" {} could not be read.", names(&standup.missed)));
     }
 
+    if !standup.full.is_empty() {
+        line.push_str(&format!(
+            " There may be more in {} than is listed here.",
+            names(&standup.full)
+        ));
+    }
+
     line
 }
 
@@ -1239,6 +1246,9 @@ pub async fn ask_agent<R: Runtime>(
     // router can place has its source read here, in Rust, and the model only
     // writes it up with no tools on offer. Everything else, and every failure,
     // is the tool loop below exactly as it was.
+    if standup.is_none() {
+        crate::embedder::revive(&app).await;
+    }
     let routed = match router::configured() {
         Some(router_client) if standup.is_none() => {
             routed(&messages, &context, &router_client, |name| {
@@ -1954,6 +1964,7 @@ mod orchestration_tests {
             connected: true,
             read: vec!["GitHub", "Linear"],
             missed: Vec::new(),
+            full: Vec::new(),
         }
     }
 
@@ -2034,6 +2045,9 @@ mod orchestration_tests {
             provenance(&standup),
             "Read just now from Linear. Jira could not be read."
         );
+
+        standup.full = vec!["Linear"];
+        assert!(provenance(&standup).ends_with("There may be more in Linear than is listed here."));
 
         standup.from_log = true;
         assert!(provenance(&standup).starts_with("Jira could not be reached"));

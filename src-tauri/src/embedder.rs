@@ -15,7 +15,7 @@
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use tauri::{AppHandle, Manager, Runtime};
@@ -23,7 +23,7 @@ use tokio::process::{Child, Command};
 
 use crate::engine;
 use crate::key;
-use crate::llama::Client;
+use crate::llama::{Client, Health};
 use crate::weights;
 
 /// The port the embedding server listens on. The engine is on 11435.
@@ -35,15 +35,49 @@ pub const OFF_VAR: &str = "CHIEF_ROUTER";
 /// How long to wait for the server to answer `/health` after starting it.
 const READY_WITHIN: Duration = Duration::from_secs(60);
 
-/// The running server, once it has answered. Set once per process.
-static CLIENT: OnceLock<Client> = OnceLock::new();
+/// How long the check before a question may take. The server is on this machine,
+/// so one that has not answered by then is busy rather than gone.
+const CHECK_WITHIN: Duration = Duration::from_secs(1);
+
+/// The running server, once it has answered.
+static CLIENT: Mutex<Option<Client>> = Mutex::new(None);
 
 /// The child this process started, so it can be stopped on exit.
 static CHILD: Mutex<Option<Child>> = Mutex::new(None);
 
 /// A client for the embedding server, if one is up.
 pub fn client() -> Option<Client> {
-    CLIENT.get().cloned()
+    CLIENT.lock().ok().and_then(|slot| slot.clone())
+}
+
+/// Start the server again if it has stopped since it last answered.
+///
+/// Asked before a question is routed. Nothing else would notice: a router that
+/// does not answer sends the question to the tool loop, which is slower and
+/// says nothing about why, and that used to last until Chief was next opened.
+/// The question that finds it gone does not wait for the new one.
+///
+/// Only a server that had been answering is started again, once for each time it
+/// stops, so one that cannot start at all is not tried on every question.
+pub async fn revive<R: Runtime>(app: &AppHandle<R>) {
+    if gone(&CLIENT).await {
+        eprintln!("the router had stopped and is being started again");
+        stop();
+        start(app);
+    }
+}
+
+/// Whether the server in `slot` is no longer there, emptying the slot if so.
+/// True for one caller only, so two questions at once start one server.
+async fn gone(slot: &Mutex<Option<Client>>) -> bool {
+    let Some(client) = slot.lock().ok().and_then(|slot| slot.clone()) else {
+        return false;
+    };
+
+    match tokio::time::timeout(CHECK_WITHIN, client.health()).await {
+        Ok(Health::Down) => slot.lock().is_ok_and(|mut slot| slot.take().is_some()),
+        _ => false,
+    }
 }
 
 /// Is the router switched off by name?
@@ -114,7 +148,7 @@ async fn bring_up<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
         return Err(format!("{} is set", crate::router::ROUTER_URL_VAR));
     }
 
-    if CLIENT.get().is_some() {
+    if client().is_some() {
         return Ok(());
     }
 
@@ -177,8 +211,10 @@ async fn bring_up<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
 
     let deadline = tokio::time::Instant::now() + READY_WITHIN;
     while tokio::time::Instant::now() < deadline {
-        if client.health().await == crate::llama::Health::Ready {
-            let _ = CLIENT.set(client);
+        if client.health().await == Health::Ready {
+            if let Ok(mut slot) = CLIENT.lock() {
+                *slot = Some(client);
+            }
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -213,6 +249,21 @@ mod tests {
             .iter()
             .map(|a| a.to_string_lossy().into_owned())
             .collect()
+    }
+
+    #[tokio::test]
+    async fn a_server_that_has_stopped_is_noticed_once_and_one_that_answers_is_kept() {
+        let (host, server) = crate::llama::test_support::serve(vec![("HTTP/1.1 200 OK", "{}")]);
+        let slot = Mutex::new(Some(Client::with_base_url(&host).expect("client")));
+
+        assert!(!gone(&slot).await, "it answered");
+        assert!(slot.lock().expect("lock").is_some());
+
+        // The stub answers once and stops listening.
+        server.await.expect("server");
+        assert!(gone(&slot).await, "it has stopped");
+        assert!(slot.lock().expect("lock").is_none());
+        assert!(!gone(&slot).await, "one stop is one restart");
     }
 
     #[test]

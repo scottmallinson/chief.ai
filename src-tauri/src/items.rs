@@ -744,8 +744,22 @@ pub struct Gathered {
     pub read: Vec<(Tracker, usize)>,
     /// Sources that are connected and could not be read, and why.
     pub unread: Vec<(Tracker, String)>,
+    /// Sources that may hold more than was read, with how many were.
+    pub full: Vec<(Tracker, usize)>,
     /// Whether any tracker or GitHub account is connected at all.
     pub connected: bool,
+}
+
+impl Gathered {
+    /// A sentence for each source that stopped at its own limit.
+    fn cut_short(&self) -> impl Iterator<Item = String> + '_ {
+        self.full.iter().map(|(tracker, count)| {
+            format!(
+                "There may be more in {}: only the {count} most recently updated were read.",
+                tracker.name()
+            )
+        })
+    }
 }
 
 /// Linear issues with their detail, from every connected workspace.
@@ -766,7 +780,7 @@ pub async fn linear_items(context: &impl Reach) -> Found<linear::Item> {
         };
 
         match context.linear().items(&credentials.access_token).await {
-            Ok(read) => found.ok(read),
+            Ok(read) => found.ok_up_to(read, linear::ITEMS_LIMIT),
             Err(error) => found.fail(error),
         }
     }
@@ -781,17 +795,19 @@ pub async fn gather(context: &recipe::Context) -> Gathered {
         pulls: Vec::new(),
         read: Vec::new(),
         unread: Vec::new(),
+        full: Vec::new(),
         connected: false,
     };
 
     let linear = linear_items(context).await;
     let jira = sources::jira(context, None).await;
 
-    for (tracker, connected, answered, failed, items) in [
+    for (tracker, connected, answered, full, failed, items) in [
         (
             Tracker::Linear,
             linear.connected,
             linear.answered,
+            linear.full,
             linear.failed,
             linear.items.iter().map(from_linear).collect::<Vec<_>>(),
         ),
@@ -799,11 +815,15 @@ pub async fn gather(context: &recipe::Context) -> Gathered {
             Tracker::Jira,
             jira.connected,
             jira.answered,
+            jira.full,
             jira.failed,
             jira.items.iter().map(from_jira).collect::<Vec<_>>(),
         ),
     ] {
         gathered.connected |= connected;
+        if full {
+            gathered.full.push((tracker, items.len()));
+        }
         if answered {
             gathered.read.push((tracker, items.len()));
             gathered.items.extend(items);
@@ -826,6 +846,9 @@ pub async fn gather(context: &recipe::Context) -> Gathered {
             Ok(found) => {
                 answered = true;
                 issues += found.len();
+                if found.len() >= usize::from(recipe::PER_SOURCE) {
+                    gathered.full.push((Tracker::Github, found.len()));
+                }
                 gathered.items.extend(found.iter().map(from_github));
             }
             Err(error) => gathered.unread.push((Tracker::Github, error.to_string())),
@@ -1007,6 +1030,7 @@ pub async fn analyse(context: &recipe::Context, days: i64) -> Option<Analysis> {
         .unread
         .iter()
         .map(|(tracker, why)| format!("{} could not be read: {why}.", tracker.name()))
+        .chain(gathered.cut_short())
         .collect();
 
     let provenance = (!gathered.read.is_empty()).then(|| {
@@ -1081,7 +1105,7 @@ async fn linear_items_of(context: &impl Reach, name: &str) -> Found<linear::Item
             .items_of(&credentials.access_token, name)
             .await
         {
-            Ok(read) => found.ok(read),
+            Ok(read) => found.ok_up_to(read, linear::ITEMS_LIMIT),
             Err(error) => found.fail(error),
         }
     }
@@ -1116,7 +1140,7 @@ async fn jira_items_of(context: &impl Reach, name: &str) -> Found<atlassian::Iss
                 .assigned_to(&site, &email, &credentials.access_token, name)
                 .await
             {
-                Ok(issues) => found.ok(issues),
+                Ok(issues) => found.ok_up_to(issues, atlassian::READ_LIMIT),
                 Err(error) => found.fail(error),
             },
             recipe::Route::Mcp => found.fail(
@@ -1141,6 +1165,7 @@ async fn gather_person(
         pulls: Vec::new(),
         read: Vec::new(),
         unread: Vec::new(),
+        full: Vec::new(),
         connected: false,
     };
 
@@ -1152,11 +1177,12 @@ async fn gather_person(
             let linear = linear_items_of(context, name).await;
             let jira = jira_items_of(context, name).await;
 
-            for (tracker, connected, answered, failed, items) in [
+            for (tracker, connected, answered, full, failed, items) in [
                 (
                     Tracker::Linear,
                     linear.connected,
                     linear.answered,
+                    linear.full,
                     linear.failed,
                     linear.items.iter().map(from_linear).collect::<Vec<_>>(),
                 ),
@@ -1164,11 +1190,15 @@ async fn gather_person(
                     Tracker::Jira,
                     jira.connected,
                     jira.answered,
+                    jira.full,
                     jira.failed,
                     jira.items.iter().map(from_jira).collect::<Vec<_>>(),
                 ),
             ] {
                 gathered.connected |= connected;
+                if full {
+                    gathered.full.push((tracker, items.len()));
+                }
                 if answered {
                     gathered.read.push((tracker, items.len()));
                     gathered.items.extend(items);
@@ -1195,6 +1225,9 @@ async fn gather_person(
             Ok(found) => {
                 answered = true;
                 issues = found.len();
+                if issues >= usize::from(recipe::PER_SOURCE) {
+                    gathered.full.push((Tracker::Github, issues));
+                }
                 gathered.items.extend(found.iter().map(from_github));
             }
             Err(error) => gathered.unread.push((Tracker::Github, error.to_string())),
@@ -1277,6 +1310,7 @@ pub async fn analyse_team(context: &recipe::Context, days: i64) -> Option<Team> 
                 tracker.name()
             ));
         }
+        unread.extend(gathered.cut_short().map(|note| format!("{label}: {note}")));
 
         if let Some(counts) = attention(&gathered.items, &gathered.pulls, window) {
             attention_lines.push(format!("- {label}: {counts}"));
@@ -1882,6 +1916,23 @@ mod tests {
         assert_eq!(
             super::headline(&[item("ENG-9", Stage::Moving)], &[], window()),
             None
+        );
+    }
+
+    #[test]
+    fn a_source_that_stopped_at_its_limit_is_named_under_the_report() {
+        let gathered = Gathered {
+            items: Vec::new(),
+            pulls: Vec::new(),
+            read: vec![(Tracker::Linear, 100), (Tracker::Jira, 3)],
+            unread: Vec::new(),
+            full: vec![(Tracker::Linear, 100)],
+            connected: true,
+        };
+
+        assert_eq!(
+            gathered.cut_short().collect::<Vec<_>>(),
+            ["There may be more in Linear: only the 100 most recently updated were read."]
         );
     }
 

@@ -173,7 +173,7 @@ impl From<PullRequestState> for PrState {
 /// How many pull requests to read in one go, from each connected account. A
 /// person with two accounts has two lists to answer from, and halving both to
 /// keep one total would answer worse than reading each of them properly.
-const PR_LIMIT: u8 = 25;
+pub(crate) const PR_LIMIT: u8 = 25;
 
 /// Arguments to [`FETCH_GITHUB_PRS`], as the model produced them.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -663,8 +663,14 @@ pub fn period_listing(call: &ToolCall, result: &Value) -> Option<Listing> {
                 }
             }
 
-            if let Some(more) = result["not_shown"][DONE].as_u64() {
-                notes.push(format!("{more} more were found than are listed here."));
+            match &result["not_shown"][DONE] {
+                Value::Number(more) => {
+                    notes.push(format!("{more} more were found than are listed here."));
+                }
+                Value::String(_) => {
+                    notes.push("There may be more than are listed here.".to_string());
+                }
+                _ => {}
             }
 
             Listing {
@@ -936,7 +942,7 @@ async fn read_outlook(
 
         let found = match what {
             OutlookRead::Events { from, to } => session
-                .events(from, to, microsoft::READ_LIMIT)
+                .events(from, to, microsoft::EVENT_LIMIT)
                 .await
                 .map(|events| events.into_iter().map(as_entry).collect::<Vec<_>>()),
             OutlookRead::Messages => session
@@ -948,7 +954,13 @@ async fn read_outlook(
         match found {
             Ok(found) => {
                 readable += 1;
-                reports.push(json!({ "account": name, "count": found.len() }));
+                let mut report = json!({ "account": name, "count": found.len() });
+                if matches!(what, OutlookRead::Events { .. })
+                    && found.len() >= usize::from(microsoft::EVENT_LIMIT)
+                {
+                    report["not_shown"] = json!("later meetings were not read");
+                }
+                reports.push(report);
 
                 // Every entry names the account it came from, so an answer
                 // about two mailboxes can say which one it means.
@@ -1204,6 +1216,44 @@ mod tests {
         .expect("should store a credential");
 
         context
+    }
+
+    /// Graph answers in start order, so a cap below the size of the week took the
+    /// meetings off its end.
+    #[tokio::test]
+    async fn a_busy_week_is_read_to_its_end() {
+        let events: Vec<Value> = (0..40)
+            .map(|n| {
+                let at = format!("2026-01-{:02}T{:02}:00:00.0000000", 5 + n / 8, 8 + n % 8);
+                json!({ "subject": format!("Meeting {n}"),
+                    "start": { "dateTime": at, "timeZone": "UTC" },
+                    "end": { "dateTime": at, "timeZone": "UTC" } })
+            })
+            .collect();
+        let (host, server) = serve(vec![(
+            "HTTP/1.1 200 OK",
+            json!({ "value": events }).to_string(),
+        )]);
+        let context = outlook(&host).await;
+
+        let result = dispatch(
+            &context,
+            &call("fetch_calendar", json!({ "range": "week" })),
+        )
+        .await;
+
+        assert_eq!(result["count"], 40);
+        let asked = server.await.expect("server").join("");
+        let top: usize = asked
+            .split("$top=")
+            .nth(1)
+            .and_then(|rest| rest.split('&').next())
+            .and_then(|top| top.parse().ok())
+            .expect("a page size");
+        assert!(
+            top > 40,
+            "the week has 40 meetings and {top} were asked for"
+        );
     }
 
     #[tokio::test]

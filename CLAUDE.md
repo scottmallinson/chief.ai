@@ -434,7 +434,9 @@ the user to install a runtime, which is the whole reason the engine is a module 
   one with only GitHub. `sources.rs` is the readers: each returns `Found{items, connected,
 answered, failed}`, which keeps "not connected" (silent), "nothing there" (said) and "could not
   be read" (reported under `not_read`) apart. **Nothing is capped for the model's convenience.**
-  A read that came back full says so under `not_shown` rather than looking complete.
+  A read that came back full says so under `not_shown` rather than looking complete: a count where
+  one is known, "at least N" or "there may be more" where the source stopped at its own limit
+  (`Found::full`). The standup and `/items` say it in a sentence written in code.
   **A period is the model's to name, and GitHub is asked with the date.** `fetch_work_overview`
   and `fetch_github_prs` take `days`; the model reads "past month" as 30 (measured on Gemma 4 E2B
   against the real catalogue: 30 of 30 right, and no tool call for "how do I prioritise a backlog?"),
@@ -758,6 +760,10 @@ Linear, whichever of them are connected, and how it is going.
   description as a whole word, which is how Jira's GitHub integration matches them. Jira's own
   development links come from an undocumented endpoint and are not used. `ENG-1` never matches
   `ENG-12`, and a test proves it.
+- **Linear's items are read in pages of 25, up to 100** (`ITEMS_LIMIT`). They come most recently
+  updated first, so stopping at one page left out exactly the overdue ticket nobody has touched.
+  In pages because each item brings its history and relations, and Linear refuses a query that
+  costs too much.
 - **Linear's detail is its own query.** `ITEMS_QUERY` is separate from `ASSIGNED_QUERY` on
   purpose: a field Linear does not recognise fails the whole request, and the brief and the work
   overview read the other one. It has been tested against stubs, not a live workspace.
@@ -1057,7 +1063,10 @@ and waits until it can answer.
   port 11436 and registers its address once it answers `/health`; `router::configured` reads that.
   With no weights, no server binary or a server that will not start the router is simply off and
   the tool loop runs as before. `CHIEF_ROUTER=off` switches it off by name; `CHIEF_ROUTER_URL`
-  still points Chief at a server of the user's own and stops `embedder` starting one.
+  still points Chief at a server of the user's own and stops `embedder` starting one. **A server that
+  has stopped is started again by the next question** (`embedder::revive`, a health check on
+  loopback, 0.3 ms); that question goes to the tool loop rather than waiting. Only one that had been
+  answering is started again, so one that cannot start is not tried every time.
 
 ## The design system
 
