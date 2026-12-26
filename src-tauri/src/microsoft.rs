@@ -312,8 +312,8 @@ impl Client {
             .await
             .map_err(|error| Error::Decode(error.to_string()))?;
 
-        let parsed: TokenReply = serde_json::from_str(&body)
-            .map_err(|error| Error::Decode(format!("{error}; body: {body}")))?;
+        let parsed: TokenReply =
+            serde_json::from_str(&body).map_err(|error| unreadable(status, &error))?;
 
         if let Some(error) = parsed.error {
             return Err(classify(&error, parsed.error_description.as_deref()));
@@ -364,6 +364,26 @@ impl Client {
             .or(me.mail)
             .ok_or_else(|| Error::Decode("Microsoft named no mailbox for this account".into()))
     }
+}
+
+/// A token reply that could not be read, without quoting any of it.
+///
+/// The reply can hold an access token and a refresh token, and an error is
+/// shown on screen and printed. serde's own message is left out too, because it
+/// quotes the value it stopped at.
+fn unreadable(status: reqwest::StatusCode, error: &serde_json::Error) -> Error {
+    let what = match error.classify() {
+        serde_json::error::Category::Eof => "it was cut short",
+        serde_json::error::Category::Data => "a field was not what was expected",
+        serde_json::error::Category::Syntax | serde_json::error::Category::Io => "it was not JSON",
+    };
+
+    Error::Decode(format!(
+        "the sign-in reply (status {}) could not be read: {what}, at line {} column {}",
+        status.as_u16(),
+        error.line(),
+        error.column()
+    ))
 }
 
 /// How many of anything one read returns.
@@ -938,6 +958,28 @@ mod tests {
             client.me("token").await.expect("should read /me"),
             "someone@example.com"
         );
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_reply_that_cannot_be_read_never_shows_the_tokens_in_it() {
+        for reply in [
+            // Cut off, not JSON, and a token where a number belongs.
+            r#"{"access_token":"secret-access","refresh_token":"secret-refresh","exp"#,
+            "<html>secret-access secret-refresh</html>",
+            r#"{"access_token":"secret-access","expires_in":"secret-refresh"}"#,
+        ] {
+            let (host, _server) = serve(vec![("HTTP/1.1 200 OK", reply)]);
+            let error = Client::against(&host)
+                .expect("should build")
+                .refresh("client", "old")
+                .await
+                .expect_err("should not be readable");
+
+            for shown in [error.to_string(), format!("{error:?}")] {
+                assert!(!shown.contains("secret"), "{shown}");
+                assert!(shown.contains("could not be read"), "{shown}");
+            }
+        }
     }
 
     #[tokio::test]
