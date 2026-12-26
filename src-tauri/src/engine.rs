@@ -24,6 +24,7 @@ use tokio::io::AsyncBufReadExt;
 use tokio::process::{Child, ChildStderr, Command};
 use tokio::task::JoinHandle;
 
+use crate::key::{self, Key};
 use crate::llama::{self, Health};
 use crate::probe::{Machine, Tier};
 use crate::weights;
@@ -568,6 +569,8 @@ enum ChildState {
 #[derive(Debug)]
 pub struct Engine {
     base_url: String,
+    /// What Chief locks the servers it starts with. See [`crate::key`].
+    key: Key,
     server: Option<PathBuf>,
     library_dirs: Vec<PathBuf>,
     /// Where the server is started from, so it finds the backends it loads at
@@ -640,8 +643,11 @@ impl Engine {
 
         let library_dirs = library_dirs(app, server.as_deref());
 
+        let key = Key::load_or_create(&data_dir);
+
         Ok(Self {
             base_url,
+            key,
             backend_dir: backend_dir(&library_dirs),
             library_dirs,
             offload: AtomicBool::new(true),
@@ -661,9 +667,19 @@ impl Engine {
         })
     }
 
-    /// Where the engine is, or will be, listening.
-    pub fn base_url(&self) -> &str {
-        &self.base_url
+    /// What the servers Chief starts are locked with.
+    pub(crate) fn key(&self) -> &Key {
+        &self.key
+    }
+
+    /// A client this engine will answer. A server the user runs themselves is
+    /// not sent the key: it is not Chief's to lock, and has no use for it.
+    pub fn client(&self) -> Result<llama::Client, llama::Error> {
+        if self.owned {
+            llama::Client::with_key(&self.base_url, &self.key)
+        } else {
+            llama::Client::with_base_url(&self.base_url)
+        }
     }
 
     /// Where the model file belongs on this machine.
@@ -829,6 +845,7 @@ impl Engine {
             .args(arguments(&self.weights, port, self.tier))
             .args(thinking_arguments(std::env::var_os(THINKING_VAR).as_ref()))
             .args(device_arguments(&self.placement()))
+            .env(key::VARIABLE, self.key.expose())
             .stdin(Stdio::null())
             // Read rather than inherited. A server that dies on the way up says
             // why on this stream, and inherited it goes to whatever terminal
@@ -1451,6 +1468,7 @@ mod tests {
     fn stopped_engine() -> Engine {
         Engine {
             base_url: "http://127.0.0.1:11435".to_string(),
+            key: Key::generate(),
             server: None,
             library_dirs: Vec::new(),
             backend_dir: None,
@@ -1579,6 +1597,7 @@ mod tests {
     fn nothing_was_started_before_anything_starts_it() {
         let engine = Engine {
             base_url: "http://127.0.0.1:11435".to_string(),
+            key: Key::generate(),
             server: None,
             library_dirs: Vec::new(),
             backend_dir: None,
@@ -1604,6 +1623,7 @@ mod tests {
     fn reads_the_port_out_of_the_address_the_client_will_use() {
         let engine = Engine {
             base_url: "http://127.0.0.1:8080".to_string(),
+            key: Key::generate(),
             server: None,
             library_dirs: Vec::new(),
             backend_dir: None,
@@ -1629,6 +1649,7 @@ mod tests {
     fn falls_back_to_the_default_port_when_the_address_names_none() {
         let engine = Engine {
             base_url: "http://localhost".to_string(),
+            key: Key::generate(),
             server: None,
             library_dirs: Vec::new(),
             backend_dir: None,
@@ -1799,6 +1820,7 @@ mod tests {
 
         Engine {
             base_url: address_nothing_is_serving(),
+            key: Key::generate(),
             server: Some(stand_in_server(dir, complaint)),
             library_dirs: Vec::new(),
             backend_dir: None,
@@ -1866,7 +1888,7 @@ mod tests {
     async fn starts_again_on_the_cpu_when_a_gpu_start_dies() {
         let dir = scratch("gpu-fallback");
         let engine = recording_engine(&dir, true, None);
-        let client = llama::Client::with_base_url(engine.base_url()).expect("loopback is allowed");
+        let client = engine.client().expect("loopback is allowed");
 
         let error = engine
             .start_and_wait(&client)
@@ -1894,6 +1916,65 @@ mod tests {
         std::fs::remove_dir_all(&dir).expect("should clean up");
     }
 
+    /// Any page in a browser can reach the engine's port, so it is started with
+    /// a key. Every account on the machine can read a command line, so the key
+    /// must not be on it.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn locks_the_server_without_showing_the_key_to_the_whole_machine() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = scratch("locked");
+        let mut engine = recording_engine(&dir, false, None);
+        let server = dir.join("llama-server");
+        std::fs::write(
+            &server,
+            format!(
+                "#!/bin/sh\necho \"$LLAMA_API_KEY\" > '{0}/key'\necho \"$*\" > '{0}/arguments'\nexit 1\n",
+                dir.display()
+            ),
+        )
+        .expect("should write the stand-in");
+        std::fs::set_permissions(&server, std::fs::Permissions::from_mode(0o755))
+            .expect("should make the stand-in executable");
+        engine.server = Some(server);
+
+        let client = engine.client().expect("loopback is allowed");
+        let _ = engine.start_and_wait(&client).await;
+
+        let given = std::fs::read_to_string(dir.join("key")).expect("should have been started");
+        let arguments = std::fs::read_to_string(dir.join("arguments")).expect("and with arguments");
+        assert_eq!(given.trim(), engine.key().expose());
+        assert!(arguments.contains("--host 127.0.0.1"), "{arguments}");
+        assert!(!arguments.contains(engine.key().expose()));
+
+        std::fs::remove_dir_all(&dir).expect("should clean up");
+    }
+
+    #[tokio::test]
+    async fn sends_the_key_to_its_own_server_and_to_nobody_elses() {
+        for owned in [true, false] {
+            let (host, server) = llama::test_support::serve(vec![(
+                "HTTP/1.1 200 OK",
+                r#"{"choices":[{"message":{"role":"assistant","content":"Yes."}}]}"#,
+            )]);
+            let mut engine = stopped_engine();
+            engine.base_url = host;
+            engine.owned = owned;
+
+            engine
+                .client()
+                .expect("loopback is allowed")
+                .chat(&llama::ChatRequest::new("chief", Vec::new()))
+                .await
+                .expect("the stub should answer");
+
+            let sent = server.await.expect("the stub should finish").remove(0);
+            let expected = format!("Bearer {}", engine.key().expose());
+            assert_eq!(sent.contains(&expected), owned, "{sent}");
+        }
+    }
+
     /// The retry exists for the GPU. An engine already on the CPU that dies is
     /// reported at once rather than started a second time the same way.
     #[cfg(unix)]
@@ -1901,7 +1982,7 @@ mod tests {
     async fn does_not_retry_an_engine_that_was_on_the_cpu_already() {
         let dir = scratch("no-second-cpu-start");
         let engine = recording_engine(&dir, false, None);
-        let client = llama::Client::with_base_url(engine.base_url()).expect("loopback is allowed");
+        let client = engine.client().expect("loopback is allowed");
 
         engine
             .start_and_wait(&client)
@@ -1925,7 +2006,7 @@ mod tests {
         let backends = dir.join("lib");
         std::fs::create_dir_all(&backends).expect("should create the directory");
         let engine = recording_engine(&dir, false, Some(backends.clone()));
-        let client = llama::Client::with_base_url(engine.base_url()).expect("loopback is allowed");
+        let client = engine.client().expect("loopback is allowed");
 
         engine
             .start_and_wait(&client)
@@ -1958,7 +2039,7 @@ mod tests {
 
         let dir = scratch("last-words");
         let engine = engine_that_dies_at_once(&dir, Some(COMPLAINT));
-        let client = llama::Client::with_base_url(engine.base_url()).expect("loopback is allowed");
+        let client = engine.client().expect("loopback is allowed");
 
         let error = engine
             .start_and_wait(&client)
@@ -1986,7 +2067,7 @@ mod tests {
     async fn admits_it_does_not_know_when_the_engine_dies_without_a_word() {
         let dir = scratch("silence");
         let engine = engine_that_dies_at_once(&dir, None);
-        let client = llama::Client::with_base_url(engine.base_url()).expect("loopback is allowed");
+        let client = engine.client().expect("loopback is allowed");
 
         let error = engine
             .start_and_wait(&client)

@@ -13,8 +13,11 @@
 
 use std::time::Duration;
 
+use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+use crate::key::Key;
 
 /// The loopback port Chief's own engine listens on.
 ///
@@ -544,11 +547,29 @@ impl Client {
 
     /// Connect to a `llama-server` at `base_url`, which must be loopback.
     pub fn with_base_url(base_url: &str) -> Result<Self, Error> {
+        Self::build(base_url, None)
+    }
+
+    /// Connect to a server Chief started, which answers only to `key`.
+    pub(crate) fn with_key(base_url: &str, key: &Key) -> Result<Self, Error> {
+        Self::build(base_url, Some(key))
+    }
+
+    fn build(base_url: &str, key: Option<&Key>) -> Result<Self, Error> {
         let base_url =
             reqwest::Url::parse(base_url).map_err(|_| Error::InvalidUrl(base_url.to_string()))?;
 
         if !is_loopback(&base_url) {
             return Err(Error::NotLoopback(base_url.to_string()));
+        }
+
+        let mut headers = HeaderMap::new();
+        if let Some(key) = key {
+            let mut value = HeaderValue::from_str(&format!("Bearer {}", key.expose()))
+                .map_err(|error| Error::Transport(error.to_string()))?;
+            // Kept out of anything that prints the client.
+            value.set_sensitive(true);
+            headers.insert(AUTHORIZATION, value);
         }
 
         let http = reqwest::Client::builder()
@@ -561,6 +582,7 @@ impl Client {
             // Nothing here should ever leave the machine, so a proxy would be
             // both useless and a way for data to escape.
             .no_proxy()
+            .default_headers(headers)
             .build()
             .map_err(|error| Error::Transport(error.to_string()))?;
 

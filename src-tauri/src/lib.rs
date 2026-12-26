@@ -28,6 +28,7 @@ mod integrations;
 mod intent;
 mod items;
 mod journal;
+mod key;
 mod linear;
 mod login;
 mod meeting_facts;
@@ -87,7 +88,7 @@ pub fn run() {
             // The engine decides where inference happens; the client is pointed
             // at it and refuses to be pointed anywhere off this machine.
             let engine = engine::Engine::discover(&app.handle().clone())?;
-            let llama = llama::Client::with_base_url(engine.base_url())?;
+            let llama = engine.client()?;
 
             app.manage(engine);
             app.manage(llama);

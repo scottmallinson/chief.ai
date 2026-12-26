@@ -336,6 +336,12 @@ the user to install a runtime, which is the whole reason the engine is a module 
   (`--ctx-size`), not a per-request option, so no request can evict the weights and there is no
   keep-alive to negotiate — the server owns one model for its lifetime. And it **warms itself** as
   it starts, so there is no warm-up to schedule.
+- **The server is locked with a key** (`key.rs`), because loopback keeps out the network and not a
+  web page: `llama-server` answers every origin, so any page open in a browser could use the model
+  and read the reply. One key per installation rather than per launch, so an engine orphaned by a
+  crash is still usable, and it goes in the environment rather than on the command line, which every
+  account can read. The router's server has the same lock. A server the user runs themselves is
+  neither locked nor sent the key.
 - `--jinja` is not optional: tool calling goes through the model's own chat template, which
   llama.cpp only applies in Jinja mode.
 
