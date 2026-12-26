@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.28.5 (2026-12-26)
+
+### Fixes
+
+- **agent:** lock the local model so other programs and web pages cannot use it ([aae43ae](https://github.com/scottmallinson/chief.ai/commit/aae43ae01b0831d8677ebf3579471c4d34f7acdb))
+
 ## 0.28.4 (2026-12-25)
 
 ### Fixes
