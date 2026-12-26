@@ -103,7 +103,8 @@ twice.
 ## How it stays private
 
 - Inference runs in a llama.cpp server Chief starts on `http://127.0.0.1:11435`. The client refuses
-  any address that is not on this machine, and the server is bound to loopback.
+  any address that is not on this machine, and the server is bound to loopback. It is started with a
+  key made on your machine, so a web page or another account cannot use it.
 - The model weights are downloaded once, from Hugging Face, when you ask for them. That request
   carries no token, no cookie and nothing about you — it is the only thing in the app that talks to
   a host you did not connect yourself.

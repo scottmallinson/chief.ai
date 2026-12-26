@@ -22,6 +22,8 @@ use tauri::{AppHandle, Manager, Runtime};
 use tokio::process::{Child, Command};
 
 use crate::engine;
+use crate::key;
+use crate::llama::Client;
 use crate::weights;
 
 /// The port the embedding server listens on. The engine is on 11435.
@@ -33,15 +35,15 @@ pub const OFF_VAR: &str = "CHIEF_ROUTER";
 /// How long to wait for the server to answer `/health` after starting it.
 const READY_WITHIN: Duration = Duration::from_secs(60);
 
-/// Where the running server is, once it has answered. Set once per process.
-static URL: OnceLock<String> = OnceLock::new();
+/// The running server, once it has answered. Set once per process.
+static CLIENT: OnceLock<Client> = OnceLock::new();
 
 /// The child this process started, so it can be stopped on exit.
 static CHILD: Mutex<Option<Child>> = Mutex::new(None);
 
-/// The address of the embedding server, if one is up.
-pub fn url() -> Option<&'static str> {
-    URL.get().map(String::as_str)
+/// A client for the embedding server, if one is up.
+pub fn client() -> Option<Client> {
+    CLIENT.get().cloned()
 }
 
 /// Is the router switched off by name?
@@ -112,7 +114,7 @@ async fn bring_up<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
         return Err(format!("{} is set", crate::router::ROUTER_URL_VAR));
     }
 
-    if URL.get().is_some() {
+    if CLIENT.get().is_some() {
         return Ok(());
     }
 
@@ -143,6 +145,10 @@ async fn bring_up<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
         .stderr(Stdio::null())
         .kill_on_drop(true);
 
+    // The same lock as the engine's: this server answers a browser as readily.
+    let key = app.state::<engine::Engine>().key().clone();
+    command.env(key::VARIABLE, key.expose());
+
     if let Some(dir) = engine::backend_dir(&library_dirs) {
         command.current_dir(dir);
     }
@@ -167,12 +173,12 @@ async fn bring_up<R: Runtime>(app: &AppHandle<R>) -> Result<(), String> {
     }
 
     let address = format!("http://127.0.0.1:{PORT}");
-    let client = crate::llama::Client::with_base_url(&address).map_err(|e| e.to_string())?;
+    let client = Client::with_key(&address, &key).map_err(|e| e.to_string())?;
 
     let deadline = tokio::time::Instant::now() + READY_WITHIN;
     while tokio::time::Instant::now() < deadline {
         if client.health().await == crate::llama::Health::Ready {
-            let _ = URL.set(address);
+            let _ = CLIENT.set(client);
             return Ok(());
         }
         tokio::time::sleep(Duration::from_millis(500)).await;

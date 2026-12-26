@@ -155,7 +155,10 @@ pub fn configured() -> Option<Client> {
         .ok()
         .filter(|url| !url.is_empty());
 
-    Client::with_base_url(&named.or_else(|| crate::embedder::url().map(str::to_string))?).ok()
+    match named {
+        Some(url) => Client::with_base_url(&url).ok(),
+        None => crate::embedder::client(),
+    }
 }
 
 /// Cosine similarity. Zero for a vector with no length, so a broken embedding
