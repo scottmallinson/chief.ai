@@ -431,7 +431,10 @@ async fn team_facts(context: &recipe::Context, today: chrono::NaiveDate) -> Vec<
     for account in recipe::outlook_accounts(context).await {
         let session = OutlookSession::new(&context.pool, &context.microsoft, account);
 
-        if let Ok(events) = session.events(&from, &to, recipe::PER_SOURCE).await {
+        if let Ok(events) = session
+            .events(&from, &to, crate::microsoft::EVENT_LIMIT)
+            .await
+        {
             meetings.extend(events.iter().map(|event| event.attendees.clone()));
         }
     }

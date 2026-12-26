@@ -832,7 +832,7 @@ pub async fn ingest_calendar(context: &recipe::Context) -> usize {
 /// meeting twice and neither copy should overwrite the other.
 ///
 /// `None` is a calendar that could not be read, and the flag says whether what
-/// came back is the whole day or stopped at [`recipe::CALENDAR_LIMIT`].
+/// came back is the whole day or stopped at the most one read returns.
 async fn todays_meetings(
     context: &recipe::Context,
     now: chrono::DateTime<chrono::Local>,
@@ -850,9 +850,12 @@ async fn todays_meetings(
         let session =
             crate::session::OutlookSession::new(&context.pool, &context.microsoft, account);
 
-        match session.events(&from, &to, recipe::CALENDAR_LIMIT).await {
+        match session
+            .events(&from, &to, crate::microsoft::EVENT_LIMIT)
+            .await
+        {
             Ok(events) => {
-                let whole = events.len() < usize::from(recipe::CALENDAR_LIMIT);
+                let whole = events.len() < usize::from(crate::microsoft::EVENT_LIMIT);
                 found.push((account, Some(events), whole));
             }
             Err(error) => {

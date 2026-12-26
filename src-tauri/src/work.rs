@@ -64,6 +64,9 @@ pub struct Part {
     pub unread: Vec<(&'static str, String)>,
     /// Lines found and not kept, because of the limit.
     pub more: usize,
+    /// The sources whose read came back as full as it can be, so there may be
+    /// more than was found.
+    pub full: Vec<&'static str>,
 }
 
 impl Part {
@@ -71,6 +74,17 @@ impl Part {
     /// to say so, or to fall back on the log, rather than report an empty day.
     pub fn is_unread(&self) -> bool {
         self.read.is_empty() && !self.unread.is_empty()
+    }
+
+    /// What is missing from the lines, for `not_shown`: a count, or words where
+    /// a source stopped at its own limit and nobody knows the count.
+    fn not_shown(&self) -> Option<Value> {
+        match (self.more, self.full.is_empty()) {
+            (0, true) => None,
+            (more, true) => Some(json!(more)),
+            (0, false) => Some(json!("there may be more")),
+            (more, false) => Some(json!(format!("at least {more}"))),
+        }
     }
 }
 
@@ -118,6 +132,8 @@ struct Reading {
     /// More lines than the question's usual limit, for a source whose lines
     /// are what the question is answered from.
     limit: Option<usize>,
+    /// The source stopped at its own limit, so there may be more.
+    full: bool,
 }
 
 impl Reading {
@@ -128,6 +144,7 @@ impl Reading {
             lines: None,
             failed: Vec::new(),
             limit: None,
+            full: false,
         }
     }
 
@@ -144,6 +161,7 @@ impl Reading {
                 .then(|| found.items.iter().filter_map(&line).collect()),
             failed: found.failed,
             limit: None,
+            full: found.full,
         }
     }
 }
@@ -158,6 +176,9 @@ fn part(readings: Vec<Reading>, limit: usize) -> Part {
             part.more += lines.len().saturating_sub(limit);
             lines.truncate(limit);
             part.lines.extend(lines);
+            if reading.full {
+                part.full.push(reading.name);
+            }
         }
 
         for why in reading.failed {
@@ -379,6 +400,9 @@ async fn pull_requests(
     match tools::fetch_github_prs(&context.pool, &context.github, state, whose, None).await {
         Ok(read) => Reading {
             name: "GitHub",
+            full: read["pull_requests"]
+                .as_array()
+                .is_some_and(|entries| entries.len() >= usize::from(tools::PR_LIMIT)),
             lines: Some(
                 read["pull_requests"]
                     .as_array()
@@ -417,6 +441,7 @@ async fn merged_pull_requests(
     let mut lines = Vec::new();
     let mut failed = Vec::new();
     let mut answered = false;
+    let mut full = false;
 
     for account in &accounts {
         match GithubSession::new(&context.pool, &context.github, account.id)
@@ -425,6 +450,7 @@ async fn merged_pull_requests(
         {
             Ok(found) => {
                 answered = true;
+                full |= found.len() >= usize::from(MERGED_PAGE);
                 let name = account
                     .label
                     .clone()
@@ -448,6 +474,7 @@ async fn merged_pull_requests(
         name: "GitHub",
         lines: answered.then_some(lines),
         failed,
+        full,
         ..Reading::default()
     }
 }
@@ -472,10 +499,7 @@ async fn github_issues(context: &Context) -> Reading {
             .assigned_issues(recipe::PER_SOURCE)
             .await
         {
-            Ok(issues) => {
-                found.answered = true;
-                found.items.extend(issues);
-            }
+            Ok(issues) => found.ok_up_to(issues, recipe::PER_SOURCE),
             Err(error) => found.failed.push(error.to_string()),
         }
     }
@@ -611,8 +635,8 @@ impl Work {
                 not_read.push(json!({ "list": name, "source": source, "why": why }));
             }
 
-            if part.more > 0 {
-                not_shown.insert(name.to_string(), json!(part.more));
+            if let Some(missing) = part.not_shown() {
+                not_shown.insert(name.to_string(), missing);
             }
         }
 
@@ -829,8 +853,7 @@ mod tests {
         let reading = |name: &'static str| Reading {
             name,
             lines: Some(lines(12)),
-            failed: Vec::new(),
-            limit: None,
+            ..Reading::default()
         };
 
         let kept = part(vec![reading("GitHub"), reading("Jira").up_to(25)], 8);
@@ -856,6 +879,26 @@ mod tests {
         let result = work.as_tool_result().expect("something was read");
 
         assert_eq!(result["not_shown"]["my_open_work"], 3);
+    }
+
+    #[test]
+    fn a_source_that_stopped_at_its_own_limit_is_never_said_to_be_complete() {
+        let shown = |kept: usize| {
+            let work = Work {
+                open: part(
+                    vec![Reading {
+                        full: true,
+                        ..reading("Linear", Some(&["one", "two", "three"]), &[])
+                    }],
+                    kept,
+                ),
+                ..Work::default()
+            };
+            work.as_tool_result().expect("something was read")["not_shown"]["my_open_work"].clone()
+        };
+
+        assert_eq!(shown(2), "at least 1");
+        assert_eq!(shown(3), "there may be more");
     }
 
     #[test]
@@ -1080,6 +1123,37 @@ mod tests {
             sent.contains("completedAt"),
             "and the done read for what they finished"
         );
+    }
+
+    #[tokio::test]
+    async fn a_full_read_of_linear_says_there_may_be_more() {
+        let nodes: Vec<Value> = (1..=crate::linear::READ_LIMIT)
+            .map(|n| json!({ "identifier": format!("REC-{n}"), "title": "T", "priority": 0 }))
+            .collect();
+        let answer = |nodes: Vec<Value>| {
+            json!({ "data": { "viewer": { "name": "S", "email": "s@example.com" },
+                "issues": { "nodes": nodes } } })
+            .to_string()
+        };
+        let (host, _server) = serve(vec![
+            ("HTTP/1.1 200 OK", answer(nodes)),
+            ("HTTP/1.1 200 OK", answer(Vec::new())),
+        ]);
+        let context = context_with_linear(&host).await;
+        connect_linear(&context).await;
+
+        let work = read(
+            &context,
+            &Scope {
+                done_since: last_week(Local::now().date_naive()),
+                day: false,
+                limit: usize::MAX,
+            },
+        )
+        .await;
+
+        assert_eq!(work.open.full, ["Linear"]);
+        assert!(work.done.full.is_empty(), "nothing finished is not a limit");
     }
 
     #[tokio::test]

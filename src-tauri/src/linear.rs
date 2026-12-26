@@ -38,6 +38,18 @@ const TIMEOUT: Duration = Duration::from_secs(15);
 /// issues would fill the prompt budget and tell the reader nothing new.
 pub const READ_LIMIT: u8 = 25;
 
+/// How many finished issues one read returns. The question names a period, up
+/// to a quarter, and a list that stops at 25 is not that period.
+pub const COMPLETED_LIMIT: u8 = 100;
+
+/// How many issues the work-items report reads, [`READ_LIMIT`] at a time.
+///
+/// They come most recently updated first, so a report that stopped at the first
+/// page left out exactly the overdue ticket nobody has touched. In pages rather
+/// than one request because each issue brings its history and relations, and
+/// Linear refuses a query that asks for too much at once.
+pub const ITEMS_LIMIT: u8 = 100;
+
 /// What can go wrong reading Linear.
 ///
 /// **No variant carries the key.** These strings reach the screen and the log.
@@ -161,10 +173,11 @@ pub struct Item {
 /// fails the whole request. Kept apart, a mistake here costs the report and
 /// nothing else.
 const ITEMS_QUERY: &str = r"
-query Items($first: Int!) {
+query Items($first: Int!, $after: String) {
   viewer { name email }
   issues(
     first: $first
+    after: $after
     filter: {
       assignee: { isMe: { eq: true } }
       completedAt: { null: true }
@@ -179,6 +192,7 @@ query Items($first: Int!) {
       attachments { nodes { url } }
       history(first: 25) { nodes { createdAt fromState { name } toState { name } } }
     }
+    pageInfo { hasNextPage endCursor }
   }
 }
 ";
@@ -191,8 +205,8 @@ query Items($first: Int!) {
 fn items_of_query() -> String {
     ITEMS_QUERY
         .replace(
-            "query Items($first: Int!)",
-            "query ItemsOf($first: Int!, $name: String!)",
+            "query Items($first: Int!, $after: String)",
+            "query ItemsOf($first: Int!, $after: String, $name: String!)",
         )
         .replace(
             "assignee: { isMe: { eq: true } }",
@@ -220,11 +234,8 @@ pub fn pull_request_in(url: &str) -> Option<String> {
         .then(|| format!("{owner}/{name}#{number}"))
 }
 
-/// Turn Linear's answer to [`ITEMS_QUERY`] into items.
-///
-/// Dug out of a `Value`, so a node missing a field costs that field and not
-/// the read.
-fn read_items(value: &serde_json::Value) -> Result<Vec<Item>, Error> {
+/// Whether Linear answered [`ITEMS_QUERY`], or said why it would not.
+fn answered(value: &serde_json::Value) -> Result<(), Error> {
     if let Some(errors) = value["errors"]
         .as_array()
         .filter(|errors| !errors.is_empty())
@@ -245,13 +256,20 @@ fn read_items(value: &serde_json::Value) -> Result<Vec<Item>, Error> {
         );
     }
 
-    let nodes = value["data"]["issues"]["nodes"]
+    value["data"]["issues"]["nodes"]
         .as_array()
-        .ok_or(Error::Decode)?;
+        .map(|_| ())
+        .ok_or(Error::Decode)
+}
 
+/// The issues Linear returned, as items.
+///
+/// Dug out of a `Value`, so a node missing a field costs that field and not
+/// the read.
+fn items_in(nodes: &[serde_json::Value]) -> Vec<Item> {
     let text = |node: &serde_json::Value, key: &str| node[key].as_str().map(str::to_string);
 
-    Ok(nodes
+    nodes
         .iter()
         .filter_map(|node| {
             let identifier = text(node, "identifier")?;
@@ -328,7 +346,7 @@ fn read_items(value: &serde_json::Value) -> Result<Vec<Item>, Error> {
                 changes,
             })
         })
-        .collect())
+        .collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -447,7 +465,7 @@ impl Client {
         self.ask(
             key,
             COMPLETED_QUERY,
-            serde_json::json!({ "first": i32::from(READ_LIMIT), "since": since }),
+            serde_json::json!({ "first": i32::from(COMPLETED_LIMIT), "since": since }),
         )
         .await
     }
@@ -482,8 +500,51 @@ impl Client {
         &self,
         key: &str,
         query: &str,
-        variables: serde_json::Value,
+        mut variables: serde_json::Value,
     ) -> Result<Vec<Item>, Error> {
+        let mut nodes: Vec<serde_json::Value> = Vec::new();
+
+        loop {
+            let mut page = self.items_page(key, query, &variables).await?;
+            let issues = &mut page["data"]["issues"];
+            let next = issues["pageInfo"]["endCursor"]
+                .as_str()
+                .filter(|_| issues["pageInfo"]["hasNextPage"] == true)
+                .map(str::to_string);
+
+            if let Some(more) = issues["nodes"].as_array_mut() {
+                nodes.append(more);
+            }
+
+            match next {
+                Some(after) if nodes.len() < usize::from(ITEMS_LIMIT) => {
+                    variables["after"] = after.into();
+                }
+                _ => break,
+            }
+        }
+
+        // Only the query that asks by name returns who each issue belongs to.
+        let mut owners: Vec<&str> = nodes
+            .iter()
+            .filter_map(|node| node["assignee"]["id"].as_str())
+            .collect();
+        owners.sort_unstable();
+        owners.dedup();
+        if owners.len() > 1 {
+            return Err(Error::Ambiguous);
+        }
+
+        Ok(items_in(&nodes))
+    }
+
+    /// One page of issues, checked for the refusals GraphQL answers 200 with.
+    async fn items_page(
+        &self,
+        key: &str,
+        query: &str,
+        variables: &serde_json::Value,
+    ) -> Result<serde_json::Value, Error> {
         let body = serde_json::json!({ "query": query, "variables": variables });
 
         let response = self
@@ -506,20 +567,9 @@ impl Client {
 
         let value: serde_json::Value = response.json().await.map_err(|_| Error::Decode)?;
 
-        // Only the query that asks by name returns who each issue belongs to.
-        let mut owners: Vec<&str> = value["data"]["issues"]["nodes"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|node| node["assignee"]["id"].as_str())
-            .collect();
-        owners.sort_unstable();
-        owners.dedup();
-        if owners.len() > 1 {
-            return Err(Error::Ambiguous);
-        }
+        answered(&value)?;
 
-        read_items(&value)
+        Ok(value)
     }
 
     async fn ask(
@@ -950,6 +1000,60 @@ mod tests {
             client.items_of("lin_api_test", "Dana Vance").await,
             Err(Error::Ambiguous)
         ));
+    }
+
+    /// `size` issues from `first` on, saying there is another page behind them.
+    fn page(first: usize, size: usize, cursor: Option<&str>) -> String {
+        let nodes: Vec<serde_json::Value> = (first..first + size)
+            .map(|n| serde_json::json!({ "identifier": format!("REC-{n}"), "title": "T" }))
+            .collect();
+
+        serde_json::json!({ "data": { "viewer": { "name": "S", "email": "s@example.com" },
+            "issues": { "nodes": nodes, "pageInfo": {
+                "hasNextPage": cursor.is_some(), "endCursor": cursor } } } })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn reads_past_the_first_page_of_items() {
+        let (host, server) = serve(vec![
+            ("HTTP/1.1 200 OK", page(1, 25, Some("cursor-one"))),
+            ("HTTP/1.1 200 OK", page(26, 5, None)),
+        ]);
+
+        let items = Client::against(&host)
+            .expect("client")
+            .items("lin_api_test")
+            .await
+            .expect("should read");
+
+        assert_eq!(items.len(), 30);
+        assert_eq!(items[29].identifier, "REC-30");
+        let sent = server.await.expect("server");
+        assert!(!sent[0].contains("cursor-one"), "{}", sent[0]);
+        assert!(
+            sent[1].contains(r#""after":"cursor-one""#),
+            "the second page has to follow the first: {}",
+            sent[1]
+        );
+    }
+
+    /// The stub has no fifth answer, so a read that went on would fail.
+    #[tokio::test]
+    async fn stops_reading_items_at_the_limit() {
+        let (host, _server) = serve(
+            (0..4)
+                .map(|n| ("HTTP/1.1 200 OK", page(n * 25 + 1, 25, Some("more"))))
+                .collect(),
+        );
+
+        let items = Client::against(&host)
+            .expect("client")
+            .items("lin_api_test")
+            .await
+            .expect("should read");
+
+        assert_eq!(items.len(), usize::from(ITEMS_LIMIT));
     }
 
     #[tokio::test]

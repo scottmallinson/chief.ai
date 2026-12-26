@@ -32,6 +32,10 @@ pub struct Found<T> {
     /// Why each account that did not answer could not be read. Never carries a
     /// credential: every error type involved is written not to.
     pub failed: Vec<String>,
+    /// A read came back as full as it can be, so there may be more than this.
+    /// Said wherever the items are, because a list that stops at a limit looks
+    /// exactly like a complete one.
+    pub full: bool,
 }
 
 impl<T> Default for Found<T> {
@@ -41,11 +45,18 @@ impl<T> Default for Found<T> {
             connected: false,
             answered: false,
             failed: Vec::new(),
+            full: false,
         }
     }
 }
 
 impl<T> Found<T> {
+    /// One account's answer, and the most that read could have returned.
+    pub(crate) fn ok_up_to(&mut self, items: Vec<T>, limit: u8) {
+        self.full |= items.len() >= usize::from(limit);
+        self.ok(items);
+    }
+
     pub(crate) fn ok(&mut self, mut items: Vec<T>) {
         self.answered = true;
         self.items.append(&mut items);
@@ -88,7 +99,13 @@ pub async fn linear(context: &impl Reach, since: Option<NaiveDate>) -> Found<lin
         };
 
         match read {
-            Ok(read) => found.ok(read.issues),
+            Ok(read) => found.ok_up_to(
+                read.issues,
+                match since {
+                    None => linear::READ_LIMIT,
+                    Some(_) => linear::COMPLETED_LIMIT,
+                },
+            ),
             Err(error) => found.fail(error),
         }
     }
@@ -141,7 +158,7 @@ pub async fn jira(context: &impl Reach, since: Option<NaiveDate>) -> Found<atlas
         };
 
         match read {
-            Ok(issues) => found.ok(issues),
+            Ok(issues) => found.ok_up_to(issues, atlassian::READ_LIMIT),
             Err(error) => found.fail(error),
         }
     }

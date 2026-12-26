@@ -391,6 +391,8 @@ pub struct Standup {
     pub read: Vec<&'static str>,
     /// The sources that are connected and did not answer.
     pub missed: Vec<&'static str>,
+    /// The sources that may hold more than was read.
+    pub full: Vec<&'static str>,
 }
 
 /// The user's work for a standup, **live from whatever they have connected**.
@@ -429,6 +431,7 @@ pub async fn standup(context: &tools::Context) -> Standup {
         connected: false,
         read: Vec::new(),
         missed: Vec::new(),
+        full: Vec::new(),
     };
 
     for (heading, live, stored) in [
@@ -459,6 +462,12 @@ pub async fn standup(context: &tools::Context) -> Standup {
         for (source, _) in &live.unread {
             if !standup.missed.contains(source) {
                 standup.missed.push(source);
+            }
+        }
+
+        for source in &live.full {
+            if !standup.full.contains(source) {
+                standup.full.push(source);
             }
         }
 

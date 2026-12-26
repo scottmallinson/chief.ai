@@ -386,7 +386,15 @@ fn unreadable(status: reqwest::StatusCode, error: &serde_json::Error) -> Error {
     ))
 }
 
-/// How many of anything one read returns.
+/// How many meetings one read of a calendar returns.
+///
+/// A period is read whole or the end of it is missing: Graph answers in start
+/// order, so a cap of 25 cut the last days off a busy week without a word. What
+/// reaches the model is held to its token budget afterwards, and says so when
+/// it was shortened.
+pub const EVENT_LIMIT: u8 = 250;
+
+/// How many messages one read returns.
 ///
 /// Graph will page further, and Chief does not: what the agent needs is what is
 /// recent, and every extra item is prompt the model has to read before it can
