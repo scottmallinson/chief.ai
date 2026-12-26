@@ -73,6 +73,14 @@ const FETCH_CALENDAR: &str = "fetch_calendar";
 const FETCH_RECENT_MAIL: &str = "fetch_recent_mail";
 const FETCH_WORK_OVERVIEW: &str = "fetch_work_overview";
 
+/// Every tool Chief has, connected or not.
+const NAMES: [&str; 4] = [
+    FETCH_GITHUB_PRS,
+    FETCH_CALENDAR,
+    FETCH_RECENT_MAIL,
+    FETCH_WORK_OVERVIEW,
+];
+
 /// Which stretch of calendar the model is asking about.
 ///
 /// A named range rather than two dates. The model is told today's date and is
@@ -115,7 +123,12 @@ struct FetchCalendarArgs {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PullRequestState {
+    /// Gemma 4 E2B also asks for `reviewing` and `draft`, which are not in the
+    /// schema: 9 of 31 measured calls. A pull request in review or in draft is
+    /// an open one, so that is what it gets, rather than an error in place of
+    /// the list.
     #[default]
+    #[serde(alias = "reviewing", alias = "draft")]
     Open,
     Closed,
     Merged,
@@ -474,14 +487,7 @@ fn written_call(content: &str) -> Option<(String, Value)> {
 pub fn call_in_text(content: &str, id: &str) -> Option<ToolCall> {
     let (name, arguments) = written_call(content)?;
 
-    if ![
-        FETCH_GITHUB_PRS,
-        FETCH_CALENDAR,
-        FETCH_RECENT_MAIL,
-        FETCH_WORK_OVERVIEW,
-    ]
-    .contains(&name.as_str())
-    {
+    if !NAMES.contains(&name.as_str()) {
         return None;
     }
 
@@ -494,10 +500,23 @@ pub fn call_in_text(content: &str, id: &str) -> Option<ToolCall> {
     ))
 }
 
+/// Whether a reply opens with the name of one of Chief's tools.
+///
+/// Gemma 4 E2B describes a call instead of making it: "fetch_calendar with range
+/// tomorrow", or the name and then its arguments a line each. No answer to a
+/// person starts that way, so it is a call that failed and not a reply. What
+/// follows the name is not read: it has no fixed form, and guessing at it could
+/// look up the wrong thing.
+pub fn describes_a_call(content: &str) -> bool {
+    let start = content.trim_start_matches(|letter: char| !letter.is_alphanumeric());
+
+    NAMES.iter().any(|name| start.starts_with(name))
+}
+
 /// Whether a reply is a tool call written out as text, of any name — which is
 /// never something to show a person.
 pub fn is_call_in_text(content: &str) -> bool {
-    written_call(content).is_some()
+    written_call(content).is_some() || describes_a_call(content)
 }
 
 /// Run the tool the model asked for and return the JSON we feed back to it.
@@ -1682,6 +1701,48 @@ mod tests {
             "t"
         )
         .is_some());
+    }
+
+    #[test]
+    fn reads_a_pull_request_in_review_or_in_draft_as_an_open_one() {
+        let state = |written: &str| {
+            serde_json::from_value::<FetchGithubPrsArgs>(json!({
+                "state": written, "whose": "reviewing",
+            }))
+            .map(|args| (args.state, args.whose))
+        };
+
+        for written in ["open", "reviewing", "draft"] {
+            assert_eq!(
+                state(written).expect("should be understood"),
+                (PullRequestState::Open, Whose::Reviewing)
+            );
+        }
+
+        // Anything else is still the model's to put right, not Chief's to guess.
+        assert!(state("shipped").is_err());
+    }
+
+    #[test]
+    fn tells_a_described_call_from_an_answer_about_one() {
+        // As Gemma 4 E2B wrote them.
+        for text in [
+            "fetch_github_prs with state open",
+            "fetch_github_prs\nstate: open\nwhose: mine",
+            "`fetch_calendar` with range tomorrow",
+            "fetch_github_prs\n",
+        ] {
+            assert!(describes_a_call(text), "{text:?}");
+        }
+
+        for text in [
+            "",
+            "You have two pull requests open.",
+            "I could not reach GitHub, so fetch_github_prs returned nothing.",
+            "Fetch the calendar from Outlook first.",
+        ] {
+            assert!(!describes_a_call(text), "{text:?}");
+        }
     }
 
     #[test]

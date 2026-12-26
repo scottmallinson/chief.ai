@@ -297,6 +297,10 @@ pub struct ChatRequest {
     pub stream: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<Tool>,
+    /// `required` where only a tool call will do. The engine then holds the
+    /// model to the shape of one, which it does not when the choice is open.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_choice: Option<&'static str>,
     /// Sampling limits, which the OpenAI contract carries at the top level.
     #[serde(flatten)]
     pub options: Options,
@@ -321,11 +325,19 @@ impl ChatRequest {
             messages,
             stream: false,
             tools: Vec::new(),
+            tool_choice: None,
             options: Options::new(),
             chat_template_kwargs: TemplateKwargs {
                 enable_thinking: false,
             },
         }
+    }
+
+    /// The same request, where the reply has to be a tool call.
+    #[must_use]
+    pub fn requiring_a_tool(mut self) -> Self {
+        self.tool_choice = Some("required");
+        self
     }
 
     /// Advertise tools the model may call.
