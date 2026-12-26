@@ -336,6 +336,11 @@ the user to install a runtime, which is the whole reason the engine is a module 
   (`--ctx-size`), not a per-request option, so no request can evict the weights and there is no
   keep-alive to negotiate — the server owns one model for its lifetime. And it **warms itself** as
   it starts, so there is no warm-up to schedule.
+- **Stop hangs up on the engine, and nothing else.** `stop_answer` ends the model call that is
+  running and refuses the next one; it does not drop the whole question, because a read cut off
+  half-way through renewing a sign-in would lose the new token. The engine only notices between
+  batches, which is what `--batch-size 512` is for: 5 s to give up on a long prompt rather than 18,
+  at the same reading speed.
 - **The server is locked with a key** (`key.rs`), because loopback keeps out the network and not a
   web page: `llama-server` answers every origin, so any page open in a browser could use the model
   and read the reply. One key per installation rather than per launch, so an engine orphaned by a

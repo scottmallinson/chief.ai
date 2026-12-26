@@ -5,12 +5,14 @@
 //! machine — the model is local and the tools read local or explicitly
 //! connected data.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager, Runtime, State};
+use tokio::sync::watch;
 
 use crate::adapter;
 use crate::clock;
@@ -235,6 +237,57 @@ impl Drop for Waiting {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::Relaxed);
     }
+}
+
+/// The questions being answered now, so that one can be stopped by its id.
+#[derive(Debug, Clone, Default)]
+pub struct Questions(Arc<Mutex<HashMap<String, watch::Sender<bool>>>>);
+
+impl Questions {
+    /// Note that `request_id` is being answered, until the guard is dropped.
+    fn begin(&self, request_id: &str) -> Asked {
+        let (stop, stopped) = watch::channel(false);
+        self.open().insert(request_id.to_string(), stop);
+
+        Asked {
+            questions: self.clone(),
+            request_id: request_id.to_string(),
+            stopped,
+        }
+    }
+
+    /// Stop one. A question that has already finished is nothing to stop.
+    fn stop(&self, request_id: &str) {
+        if let Some(stop) = self.open().get(request_id) {
+            stop.send_replace(true);
+        }
+    }
+
+    fn open(&self) -> std::sync::MutexGuard<'_, HashMap<String, watch::Sender<bool>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Held for as long as a question can be stopped.
+struct Asked {
+    questions: Questions,
+    request_id: String,
+    stopped: watch::Receiver<bool>,
+}
+
+impl Drop for Asked {
+    fn drop(&mut self) {
+        self.questions.open().remove(&self.request_id);
+    }
+}
+
+/// Stop answering a question. The window has already moved on: it keeps what
+/// was written so far, and the model stops working on the rest.
+#[tauri::command]
+pub fn stop_answer(questions: State<'_, Questions>, request_id: String) {
+    questions.stop(&request_id);
 }
 
 /// What can go wrong answering a question.
@@ -1009,6 +1062,10 @@ pub async fn ask_agent<R: Runtime>(
     model: Option<String>,
     request_id: String,
 ) -> Result<Answer, Error> {
+    // Before anything that waits, so a question can be stopped from the start.
+    let asked = app.state::<Questions>().begin(&request_id);
+    let client = client.stopped_by(asked.stopped.clone());
+
     let model = model.unwrap_or_else(|| DEFAULT_MODEL.to_string());
     let context = tools::Context {
         pool: db::pool(&app).await?,
@@ -1078,7 +1135,7 @@ pub async fn ask_agent<R: Runtime>(
                         emit(Update::Waking);
                     }
 
-                    let written = match engine.start_and_wait(client.inner()).await {
+                    let written = match engine.start_and_wait(&client).await {
                         Ok(()) => {
                             emit(Update::Tool {
                                 name: "Working out how your items are going".to_string(),
@@ -1196,7 +1253,7 @@ pub async fn ask_agent<R: Runtime>(
         );
     }
 
-    engine.start_and_wait(client.inner()).await?;
+    engine.start_and_wait(&client).await?;
 
     if let Some(standup) = &standup {
         return write_standup(&client, &model, engine.tier(), standup, |update| {
@@ -1418,6 +1475,62 @@ mod tests {
             .map(|m| m.content.as_str())
             .collect();
         assert_eq!(contents, ["first", "second", "third"]);
+    }
+
+    /// Stopping is worth having only if the engine stops too: it answers one
+    /// request at a time, so a stopped answer still being written is a wait for
+    /// the next question.
+    #[tokio::test]
+    async fn stopping_a_question_hangs_up_on_the_model_and_asks_it_nothing_more() {
+        use tokio::io::AsyncReadExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("should bind loopback");
+        let host = format!("http://{}", listener.local_addr().expect("an address"));
+        let questions = Questions::default();
+        let asked = questions.begin("request-1");
+        let other = questions.begin("request-2");
+        let client = Client::with_base_url(&host)
+            .expect("loopback is allowed")
+            .stopped_by(asked.stopped.clone());
+        let request = ChatRequest::new(DEFAULT_MODEL, vec![Message::user("Hello")]);
+
+        // An engine that takes the question and never answers it.
+        let engine = async {
+            let (mut socket, _) = listener.accept().await.expect("should be asked");
+            let mut bytes = [0_u8; 4096];
+            let _ = socket.read(&mut bytes).await;
+            questions.stop("request-1");
+            while socket.read(&mut bytes).await.is_ok_and(|read| read > 0) {}
+        };
+        let (answer, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(client.chat_stream(&request, |_| {}), engine)
+        })
+        .await
+        .expect("the model should have been hung up on");
+
+        assert!(matches!(answer, Err(llama::Error::Stopped)), "{answer:?}");
+        assert!(!*other.stopped.borrow(), "only the one named is stopped");
+
+        // A question is several requests, and none may follow the stop.
+        assert!(matches!(
+            client.chat(&request).await,
+            Err(llama::Error::Stopped)
+        ));
+        let asked_again =
+            tokio::time::timeout(std::time::Duration::from_millis(100), listener.accept()).await;
+        assert!(asked_again.is_err(), "the model was asked again");
+    }
+
+    #[test]
+    fn forgets_a_question_once_it_is_answered() {
+        let questions = Questions::default();
+
+        drop(questions.begin("request-1"));
+        questions.stop("request-1");
+
+        assert!(questions.open().is_empty());
     }
 
     #[test]

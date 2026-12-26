@@ -102,6 +102,7 @@ pub fn run() {
             app.manage(atlassian::rest::Rest::new()?);
             app.manage(connect::Pending::default());
             app.manage(agent::Attention::default());
+            app.manage(agent::Questions::default());
             // One ingestion pass at a time, whether the daemon asked or a
             // person clicked Refresh.
             app.manage(daemon::Passes::default());
@@ -146,6 +147,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             agent::ask_agent,
+            agent::stop_answer,
             background::close_window,
             background::set_keep_running,
             background::window_behaviour,

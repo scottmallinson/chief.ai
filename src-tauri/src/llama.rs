@@ -16,6 +16,7 @@ use std::time::Duration;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use tokio::sync::watch;
 
 use crate::key::Key;
 
@@ -491,6 +492,9 @@ pub enum Error {
     InvalidUrl(String),
     #[error("refusing to send your work to '{0}' — inference must stay on this machine")]
     NotLoopback(String),
+    /// The person stopped the question. Nobody is waiting to read this.
+    #[error("Stopped.")]
+    Stopped,
     #[error("Chief's local model engine is not running at {base_url}.")]
     Unreachable { base_url: String },
     #[error("the model is still loading. Give it a few seconds and ask again.")]
@@ -537,6 +541,8 @@ fn is_loopback(url: &reqwest::Url) -> bool {
 pub struct Client {
     http: reqwest::Client,
     base_url: reqwest::Url,
+    /// Says when the person has stopped the question this client is answering.
+    stop: Option<watch::Receiver<bool>>,
 }
 
 impl Client {
@@ -586,7 +592,44 @@ impl Client {
             .build()
             .map_err(|error| Error::Transport(error.to_string()))?;
 
-        Ok(Self { http, base_url })
+        Ok(Self {
+            http,
+            base_url,
+            stop: None,
+        })
+    }
+
+    /// The same client, for one question that can be stopped.
+    ///
+    /// Stopping is done here rather than by dropping the question, because a
+    /// question is not only the model. It reads the user's tools, and dropping
+    /// one of those reads can lose a sign-in: a renewed token replaces the old
+    /// one at the provider before it is saved here. So the model stops at once,
+    /// which is where the time goes, and whatever else is in hand is finished.
+    pub(crate) fn stopped_by(&self, stop: watch::Receiver<bool>) -> Self {
+        Self {
+            stop: Some(stop),
+            ..self.clone()
+        }
+    }
+
+    /// Do `work`, or give it up the moment the question is stopped. Dropping
+    /// the request closes its connection, which is how `llama-server` knows to
+    /// stop generating.
+    async fn unless_stopped<T>(
+        &self,
+        work: impl std::future::Future<Output = Result<T, Error>>,
+    ) -> Result<T, Error> {
+        let Some(mut stop) = self.stop.clone() else {
+            return work.await;
+        };
+
+        tokio::select! {
+            // Asked first, so a question already stopped sends nothing.
+            biased;
+            Ok(_) = stop.wait_for(|stopped| *stopped) => Err(Error::Stopped),
+            done = work => done,
+        }
     }
 
     /// Where this client is pointed, for anything that needs to say so.
@@ -599,6 +642,10 @@ impl Client {
     /// Use this where nobody is watching the answer appear — the background
     /// summariser. When a person is waiting, prefer [`Client::chat_stream`].
     pub async fn chat(&self, request: &ChatRequest) -> Result<Message, Error> {
+        self.unless_stopped(self.whole_reply(request)).await
+    }
+
+    async fn whole_reply(&self, request: &ChatRequest) -> Result<Message, Error> {
         let response = self.ask(request, false).await?;
         let body = response
             .text()
@@ -619,7 +666,15 @@ impl Client {
     /// broken. The complete [`Message`] is still returned — the orchestrator
     /// needs the tool calls, and the command needs something to return — so
     /// `on_token` is purely for showing progress.
-    pub async fn chat_stream<F>(
+    pub async fn chat_stream<F>(&self, request: &ChatRequest, on_token: F) -> Result<Message, Error>
+    where
+        F: FnMut(&str),
+    {
+        self.unless_stopped(self.streamed_reply(request, on_token))
+            .await
+    }
+
+    async fn streamed_reply<F>(
         &self,
         request: &ChatRequest,
         mut on_token: F,
