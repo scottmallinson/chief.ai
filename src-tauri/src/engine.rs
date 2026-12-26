@@ -364,6 +364,12 @@ pub(crate) fn arguments(weights: &Path, port: u16, tier: Tier) -> Vec<OsString> 
         // the swapping the cache exists to avoid.
         OsString::from("--cache-ram"),
         OsString::from(tier.cache_ram_mb().to_string()),
+        // The engine only notices that somebody pressed Stop between batches.
+        // At its default of 2048 tokens that was 18 seconds of reading a prompt
+        // nobody wanted, with the next question waiting behind it; at 512 it was
+        // 5, and prompts were read at the same speed.
+        OsString::from("--batch-size"),
+        OsString::from("512"),
         // Tool calling goes through the model's own chat template, which
         // llama.cpp only applies in Jinja mode.
         OsString::from("--jinja"),
@@ -1238,6 +1244,26 @@ mod tests {
             // Text from the middle of an earlier prompt was worked out against
             // that prompt, so it is not the same thing as reading it again.
             assert!(!arguments.iter().any(|argument| argument == "--cache-reuse"));
+        }
+    }
+
+    #[test]
+    fn reads_in_batches_small_enough_to_be_stopped() {
+        for tier in [Tier::Light, Tier::Standard] {
+            let arguments = arguments(Path::new("/models/model.gguf"), 11435, tier);
+            let at = arguments
+                .iter()
+                .position(|argument| argument == "--batch-size")
+                .expect("the batch size should be stated rather than defaulted");
+            let batch: u32 = arguments[at + 1]
+                .to_string_lossy()
+                .parse()
+                .expect("the batch size should be a number");
+
+            assert!(
+                batch <= 512,
+                "{tier:?} would keep reading a stopped question's prompt"
+            );
         }
     }
 

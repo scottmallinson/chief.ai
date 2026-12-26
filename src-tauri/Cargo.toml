@@ -40,8 +40,9 @@ reqwest = { version = "0.13.3", default-features = false, features = ["json", "r
 # `process` supervises the bundled llama.cpp server; `fs`/`io-util` stream the
 # model file to disk while it downloads; `net` binds the loopback listener the
 # OAuth redirect comes back to, and `macros` lets that listener watch for a new
-# connection and an answer already in flight at the same time.
-tokio = { version = "1.53.1", features = ["fs", "io-util", "macros", "net", "process", "time"] }
+# connection and an answer already in flight at the same time. `sync` is how a
+# question being answered hears that it has been stopped.
+tokio = { version = "1.53.1", features = ["fs", "io-util", "macros", "net", "process", "sync", "time"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
 # Total memory, for choosing a model that fits before two gigabytes of it are
 # downloaded. Only the `system` feature: the disk, network and component

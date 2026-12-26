@@ -1,6 +1,6 @@
 import { useCallback, useRef, useState } from 'react';
 
-import { askAgent, describeTool, type ChatMessage } from '@/lib/agent';
+import { askAgent, describeTool, type ChatMessage, type ChatTurn } from '@/lib/agent';
 
 type Status = 'idle' | 'thinking';
 
@@ -13,6 +13,25 @@ export interface UseChat {
   activity: string | null;
   error: string | null;
   send: (content: string) => void;
+  /** Give up on the answer being written, keeping what there is of it. */
+  stop: () => void;
+  /** Start again with nothing said. */
+  clear: () => void;
+}
+
+/**
+ * What the model is shown of the conversation.
+ *
+ * A question stopped before a word was written has no answer, and sending it
+ * would have the model answer it now, along with the next one.
+ */
+function turnsOf(messages: ChatMessage[]): ChatTurn[] {
+  return messages
+    .filter((message, index) => {
+      const said = message.role === 'user' ? messages[index + 1] : message;
+      return !(said?.stopped === true && said.content === '');
+    })
+    .map(({ role, content }) => ({ role, content }));
 }
 
 /** Hold a conversation with the local model. */
@@ -23,13 +42,18 @@ export function useChat(): UseChat {
   const [activity, setActivity] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const nextId = useRef(0);
+  // The question in flight. Anything that arrives for another is ignored.
+  const asking = useRef<AbortController | null>(null);
 
   const identify = useCallback((kind: string) => {
     nextId.current += 1;
-    return `${kind}-${nextId.current}`;
+    // The time as well, because the count starts again when the window reloads
+    // and an answer to a question asked before that may still be arriving.
+    return `${kind}-${Date.now()}-${nextId.current}`;
   }, []);
 
   const settle = useCallback(() => {
+    asking.current = null;
     setPartial('');
     setActivity(null);
     setStatus('idle');
@@ -55,10 +79,15 @@ export function useChat(): UseChat {
       setActivity(null);
       setError(null);
 
+      const inFlight = new AbortController();
+      asking.current = inFlight;
+
       askAgent(
-        transcript.map(({ role, content: text }) => ({ role, content: text })),
+        turnsOf(transcript),
         identify('request'),
         (update) => {
+          if (asking.current !== inFlight) return;
+
           switch (update.kind) {
             case 'delta':
               setActivity(null);
@@ -80,8 +109,11 @@ export function useChat(): UseChat {
               break;
           }
         },
+        inFlight.signal,
       )
         .then((reply) => {
+          if (asking.current !== inFlight) return;
+
           // Cleared in the same update as the finished message, so the answer
           // is never on screen twice.
           settle();
@@ -101,6 +133,8 @@ export function useChat(): UseChat {
           ]);
         })
         .catch((cause: unknown) => {
+          if (asking.current !== inFlight) return;
+
           settle();
           setError(cause instanceof Error ? cause.message : String(cause));
         });
@@ -108,5 +142,30 @@ export function useChat(): UseChat {
     [identify, messages, settle, status],
   );
 
-  return { messages, status, partial, activity, error, send };
+  const stop = useCallback(() => {
+    if (asking.current === null) return;
+
+    asking.current.abort();
+    settle();
+    setMessages((current) => [
+      ...current,
+      {
+        id: identify('message'),
+        role: 'assistant',
+        content: partial,
+        at: new Date().toISOString(),
+        provenance: null,
+        stopped: true,
+      },
+    ]);
+  }, [identify, partial, settle]);
+
+  const clear = useCallback(() => {
+    asking.current?.abort();
+    settle();
+    setMessages([]);
+    setError(null);
+  }, [settle]);
+
+  return { messages, status, partial, activity, error, send, stop, clear };
 }

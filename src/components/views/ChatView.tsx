@@ -7,7 +7,7 @@ import {
   type ReactNode,
   type UIEvent,
 } from 'react';
-import { Send } from 'lucide-react';
+import { Send, Square } from 'lucide-react';
 
 import { ChiefMark } from '@/components/ChiefMark';
 import { Button } from '@/components/ui/button';
@@ -103,7 +103,7 @@ function EmptyState() {
  * said, which is the same mistake as discarding an interrupted answer.
  */
 export function ChatView({ chat }: { chat: UseChat }) {
-  const { messages, status, partial, activity, error, send } = chat;
+  const { messages, status, partial, activity, error, send, stop, clear } = chat;
   const [draft, setDraft] = useState('');
   const transcript = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
@@ -184,6 +184,13 @@ export function ChatView({ chat }: { chat: UseChat }) {
                         them in separate elements is what stops a model that
                         writes its own "Sources:" line from being read as
                         this one. */}
+                    {message.stopped && (
+                      <span className="mt-2.5 block micro text-muted-foreground">
+                        {message.content === ''
+                          ? 'Stopped before an answer'
+                          : 'Stopped before it finished'}
+                      </span>
+                    )}
                     {message.provenance !== null && (
                       <span className="mt-2.5 block micro text-muted-foreground">
                         {message.provenance}
@@ -244,6 +251,20 @@ export function ChatView({ chat }: { chat: UseChat }) {
                 {opener}
               </button>
             ))}
+            {messages.length > 0 && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="sm"
+                className="ml-auto h-6 px-2 text-[11px]"
+                onClick={() => {
+                  clear();
+                  composer.current?.focus();
+                }}
+              >
+                New chat
+              </Button>
+            )}
           </div>
 
           <div className="flex items-end gap-2">
@@ -257,10 +278,26 @@ export function ChatView({ chat }: { chat: UseChat }) {
               aria-label="Message your chief of staff"
               className="max-h-40 min-h-[34px] flex-1 resize-none rounded-md border border-input bg-background px-3 py-2 text-sm disabled:opacity-60"
             />
-            <Button type="submit" size="icon" disabled={isThinking || draft.trim() === ''}>
-              <Send aria-hidden />
-              <span className="sr-only">Send message</span>
-            </Button>
+            {isThinking ? (
+              <Button
+                type="button"
+                variant="outline"
+                size="icon"
+                onClick={() => {
+                  stop();
+                  // This button goes when it is pressed, and focus with it.
+                  composer.current?.focus();
+                }}
+              >
+                <Square aria-hidden />
+                <span className="sr-only">Stop answering</span>
+              </Button>
+            ) : (
+              <Button type="submit" size="icon" disabled={draft.trim() === ''}>
+                <Send aria-hidden />
+                <span className="sr-only">Send message</span>
+              </Button>
+            )}
           </div>
         </div>
       </form>

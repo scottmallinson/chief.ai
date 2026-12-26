@@ -276,6 +276,113 @@ describe('ChatView', () => {
     expect(handlers).toHaveLength(0);
   });
 
+  /** The id a question was asked with, whatever has been called since. */
+  function askedAs(index: number): string {
+    const calls = invoke.mock.calls as [string, { requestId: string }][];
+
+    return calls.filter(([command]) => command === 'ask_agent')[index]?.[1].requestId ?? '';
+  }
+
+  describe('stopping', () => {
+    it('stops the model and keeps what it had written', async () => {
+      holdTheAnswer();
+
+      render(<Chat />);
+      await ask('What did I ship?');
+      stream({ requestId: requestId(), kind: 'delta', text: 'You merged ' });
+      const stopped = requestId();
+      await userEvent.click(screen.getByRole('button', { name: 'Stop answering' }));
+
+      expect(invoke).toHaveBeenLastCalledWith('stop_answer', { requestId: stopped });
+      expect(screen.getByText(/You merged/)).toBeInTheDocument();
+      expect(screen.getByText('Stopped before it finished')).toBeInTheDocument();
+      expect(screen.queryByRole('status')).not.toBeInTheDocument();
+      expect(screen.getByRole('textbox', { name: 'Message your chief of staff' })).toHaveFocus();
+    });
+
+    it('ignores whatever a stopped question still has to say', async () => {
+      const finish: ((reply: Answer) => void)[] = [];
+      invoke.mockImplementation((command: string) =>
+        command === 'ask_agent'
+          ? new Promise<Answer>((settle) => finish.push(settle))
+          : Promise.resolve(null),
+      );
+
+      render(<Chat />);
+      await ask('What did I ship?');
+      await userEvent.click(screen.getByRole('button', { name: 'Stop answering' }));
+      await ask('What is next?');
+
+      stream({ requestId: askedAs(0), kind: 'delta', text: 'Too late.' });
+      await act(async () => {
+        finish[0]?.(replied('Far too late.'));
+        await Promise.resolve();
+      });
+
+      expect(screen.queryByText(/too late/i)).not.toBeInTheDocument();
+      // And the question that replaced it is still being waited on.
+      expect(screen.getByRole('status')).toBeInTheDocument();
+    });
+
+    it('does not send the model a question that was stopped before an answer', async () => {
+      holdTheAnswer();
+
+      render(<Chat />);
+      await ask('The wrong question');
+      await userEvent.click(screen.getByRole('button', { name: 'Stop answering' }));
+      expect(screen.getByText('Stopped before an answer')).toBeInTheDocument();
+      await ask('The right one');
+
+      expect(invoke).toHaveBeenLastCalledWith('ask_agent', {
+        messages: [{ role: 'user', content: 'The right one' }],
+        requestId: expect.any(String) as string,
+      });
+    });
+  });
+
+  describe('starting again', () => {
+    it('offers nothing to clear until something has been said', () => {
+      render(<Chat />);
+
+      expect(screen.queryByRole('button', { name: 'New chat' })).not.toBeInTheDocument();
+    });
+
+    it('forgets the conversation, on screen and for the model', async () => {
+      invoke.mockResolvedValue(replied('Two.'));
+
+      render(<Chat />);
+      await ask('How many?');
+      await screen.findByText('Two.');
+      await userEvent.click(screen.getByRole('button', { name: 'New chat' }));
+
+      expect(screen.queryByText('Two.')).not.toBeInTheDocument();
+      expect(screen.getByRole('heading', { name: 'Ask about your work' })).toBeInTheDocument();
+
+      await ask('What is next?');
+      expect(invoke).toHaveBeenLastCalledWith('ask_agent', {
+        messages: [{ role: 'user', content: 'What is next?' }],
+        requestId: expect.any(String) as string,
+      });
+    });
+
+    it('stops the answer in flight rather than letting it land in the new one', async () => {
+      holdTheAnswer();
+
+      render(<Chat />);
+      await ask('What did I ship?');
+      const cleared = requestId();
+      const late = resolve;
+      await userEvent.click(screen.getByRole('button', { name: 'New chat' }));
+
+      expect(invoke).toHaveBeenLastCalledWith('stop_answer', { requestId: cleared });
+      await act(async () => {
+        late?.(replied('Too late.'));
+        await Promise.resolve();
+      });
+      expect(screen.queryByText('Too late.')).not.toBeInTheDocument();
+    });
+  });
+
   describe('where an answer came from', () => {
     /**
      * The footer replaced a count of the tool names seen on the stream. That

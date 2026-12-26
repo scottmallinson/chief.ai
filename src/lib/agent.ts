@@ -25,6 +25,8 @@ export interface ChatMessage {
    * An empty footer claiming otherwise would be worse than none.
    */
   provenance: string | null;
+  /** The reader stopped this answer, so what is here is not all of it. */
+  stopped?: true;
 }
 
 /** What `ask_agent` resolves with: the answer, and where it came from. */
@@ -76,6 +78,9 @@ export function describeTool(name: string): string {
  * app feel broken. `requestId` ties the updates to this question, since the
  * events go to the whole window.
  *
+ * Aborting `signal` stops the model, which would otherwise go on writing an
+ * answer nobody is waiting for while the next question waits behind it.
+ *
  * The system prompt is set in Rust, not here — the renderer cannot change how
  * the agent is instructed.
  */
@@ -83,15 +88,26 @@ export async function askAgent(
   messages: ChatTurn[],
   requestId: string,
   onUpdate: (update: AgentUpdate) => void,
+  signal: AbortSignal,
 ): Promise<Answer> {
   // Subscribed before the question is asked, so the opening words are not lost.
   const stopListening = await listen<StreamEvent>(STREAM_EVENT, ({ payload }) => {
     if (payload.requestId === requestId) onUpdate(payload);
   });
 
+  const stop = () => {
+    // Nobody is waiting for this, so a failure has nobody to be told to.
+    invoke('stop_answer', { requestId }).catch(() => undefined);
+  };
+
   try {
+    // Stopped before it was asked, so there is nothing to ask.
+    if (signal.aborted) throw new Error('Stopped.');
+    signal.addEventListener('abort', stop);
+
     return await invoke<Answer>('ask_agent', { messages, requestId });
   } finally {
+    signal.removeEventListener('abort', stop);
     stopListening();
   }
 }
