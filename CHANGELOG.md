@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.29.1 (2026-12-26)
+
+### Fixes
+
+- **integrations:** check every downloaded model against its fingerprint ([ecd4a66](https://github.com/scottmallinson/chief.ai/commit/ecd4a661a0c7ccf73af1b5cf1d61cdc43a4d4b3e))
+
+## 0.29.0 (2026-12-26)
+
+### Features
+
+- **agent:** add Stop and New chat to the conversation ([3930225](https://github.com/scottmallinson/chief.ai/commit/39302251986af270f0ebb4694556e82d5982ee72))
+- **ui:** keep the rest of Chief working when one screen fails ([e30ef43](https://github.com/scottmallinson/chief.ai/commit/e30ef43802409d230faa2ec368a22f299ea5ef26))
+
 ## 0.28.5 (2026-12-26)
 
 ### Fixes
