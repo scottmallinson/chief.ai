@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.29.1 (2026-12-26)
+
+### Fixes
+
+- **integrations:** check every downloaded model against its fingerprint ([ecd4a66](https://github.com/scottmallinson/chief.ai/commit/ecd4a661a0c7ccf73af1b5cf1d61cdc43a4d4b3e))
+
 ## 0.29.0 (2026-12-26)
 
 ### Features
