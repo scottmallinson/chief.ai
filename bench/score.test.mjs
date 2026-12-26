@@ -78,6 +78,38 @@ describe('parseStream', () => {
     ]);
     expect(parseStream(text('hello')).content).toBe('hello');
   });
+
+  it('reads a reply that was not streamed', () => {
+    const call = (name, args) => ({
+      type: 'function',
+      function: { name, arguments: JSON.stringify(args) },
+    });
+    const body = JSON.stringify({
+      choices: [
+        {
+          finish_reason: 'tool_calls',
+          index: 0,
+          message: {
+            role: 'assistant',
+            content: '',
+            tool_calls: [
+              call('fetch_github_prs', { state: 'open' }),
+              call('fetch_calendar', { range: 'today' }),
+            ],
+          },
+        },
+      ],
+    });
+
+    expect(parseStream(body)).toEqual({
+      content: '',
+      finish: 'tool_calls',
+      calls: [
+        { name: 'fetch_github_prs', arguments: '{"state":"open"}' },
+        { name: 'fetch_calendar', arguments: '{"range":"today"}' },
+      ],
+    });
+  });
 });
 
 describe('inventedThings', () => {
