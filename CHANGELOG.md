@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.29.5 (2026-12-26)
+
+### Fixes
+
+- **integrations:** read past 25 meetings and tickets, and say when a list is cut ([a470277](https://github.com/scottmallinson/chief.ai/commit/a470277016cc6922e3686bcbac8b9f2eeb8432fd))
+- **agent:** start the routing model again when it stops ([7936c23](https://github.com/scottmallinson/chief.ai/commit/7936c236c9bd1ad350a20de1ec71b6934a1a4bf5))
+- **auth:** keep tokens out of a failed Microsoft sign-in message ([b66b28e](https://github.com/scottmallinson/chief.ai/commit/b66b28e3b014901433125843745ccd9c41ed84f0))
+
 ## 0.29.4 (2026-12-26)
 
 ### Fixes
