@@ -433,7 +433,9 @@ the user to install a runtime, which is the whole reason the engine is a module 
   one-line strings under the same keys, so a user with only Linear gets the same answer shape as
   one with only GitHub. `sources.rs` is the readers: each returns `Found{items, connected,
 answered, failed}`, which keeps "not connected" (silent), "nothing there" (said) and "could not
-  be read" (reported under `not_read`) apart. **Nothing is capped for the model's convenience.**
+  be read" (reported under `not_read`) apart. The brief, `/items` and
+  the standup read Linear and Jira here too, so a fix to a reader reaches all of them; a new read of
+  either goes in `sources.rs`, never in the caller. **Nothing is capped for the model's convenience.**
   A read that came back full says so under `not_shown` rather than looking complete: a count where
   one is known, "at least N" or "there may be more" where the source stopped at its own limit
   (`Found::full`). The standup and `/items` say it in a sentence written in code.
@@ -941,7 +943,7 @@ helps, so there has to be a second way in.
   Linear's is `completedAt`/`canceledAt` being null: every workspace renames its states and none
   of them can rename that.
 - **Confluence failing does not cost the Jira half.** They are separate products and separate
-  permissions on the same token, so `recipe::atlassian` catches them separately. Pages land under
+  permissions on the same token, so `sources::jira` and `sources::confluence` read them apart. Pages land under
   their own heading — the brief already reports which sources had something to say.
 
 ## Background daemon
