@@ -1546,16 +1546,12 @@ pub(crate) mod test_support {
         (format!("http://127.0.0.1:{port}"), handle)
     }
 
-    /// Bind and immediately release a port, so nothing is listening on it.
+    /// An address with nothing behind it.
+    ///
+    /// Port 1, not a free port taken and let go: another test's stub could be
+    /// given that one before it was used. The system never hands out port 1.
     pub fn closed_port() -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("should bind loopback");
-        let port = listener
-            .local_addr()
-            .expect("socket should have an address")
-            .port();
-        drop(listener);
-
-        format!("http://127.0.0.1:{port}")
+        "http://127.0.0.1:1".to_string()
     }
 }
 

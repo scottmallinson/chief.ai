@@ -1815,19 +1815,6 @@ mod tests {
         dir
     }
 
-    /// A loopback address with nothing behind it, so a health check can only
-    /// fail. Asked of the operating system rather than picked, so a real
-    /// `llama-server` on the usual port cannot make this test pass.
-    fn address_nothing_is_serving() -> String {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("should bind a port");
-        let port = listener
-            .local_addr()
-            .expect("a bound listener has an address")
-            .port();
-        drop(listener);
-        format!("http://127.0.0.1:{port}")
-    }
-
     /// A stand-in for `llama-server` that dies the way a real one does when the
     /// machine cannot run it: whatever it has to say on stderr, no port opened,
     /// and gone in milliseconds.
@@ -1856,7 +1843,7 @@ mod tests {
         std::fs::write(&weights, b"GGUF").expect("should write the stand-in weights");
 
         Engine {
-            base_url: address_nothing_is_serving(),
+            base_url: crate::llama::test_support::closed_port(),
             key: Key::generate(),
             server: Some(stand_in_server(dir, complaint)),
             library_dirs: Vec::new(),
