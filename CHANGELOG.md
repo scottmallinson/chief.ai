@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.29.6 (2026-12-27)
+
+### Fixes
+
+- **auth:** renew an account's sign-in once at a time ([4349658](https://github.com/scottmallinson/chief.ai/commit/43496586f592097b867953b41f9dd2b9fd18159f))
+
+### Performance
+
+- **integrations:** read connected tools at the same time ([51fa85a](https://github.com/scottmallinson/chief.ai/commit/51fa85a3e2fbadf55d465ddd34b4c4054ee2873b))
+
 ## 0.29.5 (2026-12-26)
 
 ### Fixes
