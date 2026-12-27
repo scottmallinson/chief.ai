@@ -510,8 +510,14 @@ calling the model at all.
   `None` and the tool loop takes the question after all.
 - `/brief` **reads** today's brief and never regenerates it, on the same principle as
   `todays_brief`: writing one is a model call, and this is meant to be the free way to read it.
-- Routing happens in `ask_agent` **before the engine is started**, so a question answerable from
-  this machine's own disk does not first wait for a couple of gigabytes of weights to be read.
+- Routing happens in `agent::answer_question` **before the engine is started**, so a question
+  answerable from this machine's own disk does not first wait for a couple of gigabytes of weights to
+  be read.
+- **The app and the benchmark both call `answer_question`.** `ask_agent` adds only what belongs to
+  the window: Stop, `Attention`, restarting the embedding router and the event each update goes out
+  on. The benchmark used to have its own copy of the steps, so a change to one had to be remembered
+  in the other. A new step goes in `answer_question`, never in `ask_agent`. The router and the recipe
+  context are passed as futures, so a question that needs neither never wakes them.
 - The tool catalogue's cap lives beside it, in `agent::tests::keeps_the_tool_catalogue_within_its_budget`:
   6 tools and 600 tokens. The tokens are the ceiling that bites — three tools already cost 477 — so
   the fourth tool is where it starts having an opinion. Raising either number is a decision about

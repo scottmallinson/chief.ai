@@ -1074,6 +1074,42 @@ impl Engine {
     }
 }
 
+/// Engines for the tests of code that is handed one.
+#[cfg(test)]
+impl Engine {
+    /// One with no child process and nothing to start.
+    pub(crate) fn stopped() -> Self {
+        Self {
+            base_url: "http://127.0.0.1:11435".to_string(),
+            key: Key::generate(),
+            server: None,
+            library_dirs: Vec::new(),
+            backend_dir: None,
+            offload: AtomicBool::new(true),
+            gpu_override: None,
+            gpu_choice: Mutex::new(None),
+            found: Mutex::new(None),
+            weights: PathBuf::from("/models/model.gguf"),
+            tier: Tier::Standard,
+            model: weights::GEMMA,
+            owned: true,
+            child: Mutex::new(None),
+            last_used: Mutex::new(Instant::now()),
+            working: Arc::new(AtomicUsize::new(0)),
+            warned_about_stray: AtomicBool::new(false),
+            output: Output::default(),
+        }
+    }
+
+    /// One somebody else started, so all there is to do is ask it.
+    pub(crate) fn already_running(tier: Tier) -> Self {
+        let mut engine = Self::stopped();
+        engine.tier = tier;
+        engine.owned = false;
+        engine
+    }
+}
+
 impl Drop for Engine {
     fn drop(&mut self) {
         self.stop();
@@ -1489,34 +1525,9 @@ mod tests {
         std::fs::remove_dir_all(&root).expect("should clean up");
     }
 
-    /// An engine with no child process, for the idle rules — which decide
-    /// whether to stop something, and can be asked that without one running.
-    fn stopped_engine() -> Engine {
-        Engine {
-            base_url: "http://127.0.0.1:11435".to_string(),
-            key: Key::generate(),
-            server: None,
-            library_dirs: Vec::new(),
-            backend_dir: None,
-            offload: AtomicBool::new(true),
-            gpu_override: None,
-            gpu_choice: Mutex::new(None),
-            found: Mutex::new(None),
-            weights: PathBuf::from("/models/model.gguf"),
-            tier: Tier::Standard,
-            model: weights::GEMMA,
-            owned: true,
-            child: Mutex::new(None),
-            last_used: Mutex::new(Instant::now()),
-            working: Arc::new(AtomicUsize::new(0)),
-            warned_about_stray: AtomicBool::new(false),
-            output: Output::default(),
-        }
-    }
-
     #[test]
     fn an_engine_nobody_has_used_is_not_stopped_before_its_time() {
-        let engine = stopped_engine();
+        let engine = Engine::stopped();
 
         assert!(
             !engine.stop_if_idle(false, Duration::from_secs(600)),
@@ -1529,7 +1540,7 @@ mod tests {
         // ensure_running is called on the way into every question and every
         // daemon pass. A warning without this flag would be printed on all of
         // them.
-        let engine = stopped_engine();
+        let engine = Engine::stopped();
 
         assert!(!engine.warned_about_stray.load(Ordering::SeqCst));
 
@@ -1551,7 +1562,7 @@ mod tests {
         // place. Attention cannot serve here — the daemon reads it to stand
         // aside for the user, so raising it would make the daemon yield to
         // itself.
-        let engine = stopped_engine();
+        let engine = Engine::stopped();
         let working = engine.working();
 
         assert!(
@@ -1569,7 +1580,7 @@ mod tests {
 
     #[test]
     fn two_pieces_of_work_both_have_to_finish() {
-        let engine = stopped_engine();
+        let engine = Engine::stopped();
 
         let first = engine.working();
         let second = engine.working();
@@ -1583,7 +1594,7 @@ mod tests {
 
     #[test]
     fn an_engine_still_being_waited_on_is_left_alone() {
-        let engine = stopped_engine();
+        let engine = Engine::stopped();
 
         // Idle by the clock, but somebody is owed an answer: a question that
         // takes longer than the timeout must not have the engine pulled out
@@ -1596,7 +1607,7 @@ mod tests {
 
     #[test]
     fn a_server_the_user_runs_themselves_is_never_stopped() {
-        let mut engine = stopped_engine();
+        let mut engine = Engine::stopped();
         engine.owned = false;
 
         assert!(
@@ -1607,7 +1618,7 @@ mod tests {
 
     #[test]
     fn asking_for_the_engine_counts_as_using_it() {
-        let engine = stopped_engine();
+        let engine = Engine::stopped();
         std::thread::sleep(Duration::from_millis(20));
 
         let before = engine.idle_for();
@@ -1984,7 +1995,7 @@ mod tests {
                 "HTTP/1.1 200 OK",
                 r#"{"choices":[{"message":{"role":"assistant","content":"Yes."}}]}"#,
             )]);
-            let mut engine = stopped_engine();
+            let mut engine = Engine::stopped();
             engine.base_url = host;
             engine.owned = owned;
 

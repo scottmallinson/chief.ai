@@ -33,7 +33,7 @@ use futures_util::StreamExt;
 use tokio::process::{Child, Command};
 
 use crate::probe::Tier;
-use crate::{agent, engine, facts, items, propose, tools};
+use crate::{agent, engine, facts, items, propose};
 
 // ---------------------------------------------------------------------------
 // The recording proxy
@@ -1136,9 +1136,8 @@ async fn play(id: &str, engine_url: &str, tier: Tier) -> Played {
             let world = world(Some(&github.host), None, &filler.host).await;
             daemon::run_once(&world.daemon()).await.expect("a pass");
 
-            let context = tools::Context::from_recipe(&world.ctx);
             let client = llama::Client::with_base_url(engine_url).expect("client");
-            let answer = agent::answer_for_bench(&client, &context, tier, "Draft my standup")
+            let answer = agent::answer_for_bench(&client, &world.ctx, tier, "Draft my standup")
                 .await
                 .map_err(|error| error.to_string());
 
@@ -1202,7 +1201,6 @@ async fn play(id: &str, engine_url: &str, tier: Tier) -> Played {
             })
             .await;
             let world = world(Some(&github.host), None, NOWHERE).await;
-            let context = tools::Context::from_recipe(&world.ctx);
             let client = llama::Client::with_base_url(engine_url).expect("client");
 
             let (question, key) = if id == "tool-open-prs" {
@@ -1229,7 +1227,7 @@ async fn play(id: &str, engine_url: &str, tier: Tier) -> Played {
             let answer = if routed {
                 Err("routed".to_string())
             } else {
-                agent::answer_for_bench(&client, &context, tier, question)
+                agent::answer_for_bench(&client, &world.ctx, tier, question)
                     .await
                     .map_err(|error| error.to_string())
             };
@@ -1273,7 +1271,6 @@ async fn play(id: &str, engine_url: &str, tier: Tier) -> Played {
             })
             .await;
             let world = world(Some(&github.host), None, NOWHERE).await;
-            let context = tools::Context::from_recipe(&world.ctx);
             let client = llama::Client::with_base_url(engine_url).expect("client");
             let question = "Which pull requests of mine are still open?";
 
@@ -1281,7 +1278,7 @@ async fn play(id: &str, engine_url: &str, tier: Tier) -> Played {
             let answer = if routed {
                 Err("routed".to_string())
             } else {
-                agent::answer_for_bench(&client, &context, tier, question)
+                agent::answer_for_bench(&client, &world.ctx, tier, question)
                     .await
                     .map_err(|error| error.to_string())
             };
@@ -1323,7 +1320,6 @@ async fn play(id: &str, engine_url: &str, tier: Tier) -> Played {
             )
             .await;
             let world = world(None, Some(&graph.host), NOWHERE).await;
-            let context = tools::Context::from_recipe(&world.ctx);
             let client = llama::Client::with_base_url(engine_url).expect("client");
             let question = "What meetings do I have tomorrow?";
 
@@ -1331,7 +1327,7 @@ async fn play(id: &str, engine_url: &str, tier: Tier) -> Played {
             let answer = if routed {
                 Err("routed".to_string())
             } else {
-                agent::answer_for_bench(&client, &context, tier, question)
+                agent::answer_for_bench(&client, &world.ctx, tier, question)
                     .await
                     .map_err(|error| error.to_string())
             };
@@ -1474,7 +1470,6 @@ async fn play(id: &str, engine_url: &str, tier: Tier) -> Played {
             };
             let graph = graph_with(events, vec![]).await;
             let world = world(None, Some(&graph.host), NOWHERE).await;
-            let context = tools::Context::from_recipe(&world.ctx);
             let client = llama::Client::with_base_url(engine_url).expect("client");
 
             let (question, key) = match id {
@@ -1517,7 +1512,7 @@ async fn play(id: &str, engine_url: &str, tier: Tier) -> Played {
             let answer = if routed {
                 Err("routed".to_string())
             } else {
-                agent::answer_for_bench(&client, &context, tier, question)
+                agent::answer_for_bench(&client, &world.ctx, tier, question)
                     .await
                     .map_err(|error| error.to_string())
             };
@@ -1543,11 +1538,10 @@ async fn play(id: &str, engine_url: &str, tier: Tier) -> Played {
             })
             .await;
             let world = world(Some(&github.host), None, NOWHERE).await;
-            let context = tools::Context::from_recipe(&world.ctx);
             let client = llama::Client::with_base_url(engine_url).expect("client");
             let question = "Which pull requests are waiting for my review?";
 
-            let answer = agent::answer_for_bench(&client, &context, tier, question)
+            let answer = agent::answer_for_bench(&client, &world.ctx, tier, question)
                 .await
                 .map_err(|error| error.to_string());
             Played {
@@ -1564,11 +1558,10 @@ async fn play(id: &str, engine_url: &str, tier: Tier) -> Played {
         "tool-tomorrow-empty" => {
             let graph = graph_with(vec![], vec![]).await;
             let world = world(None, Some(&graph.host), NOWHERE).await;
-            let context = tools::Context::from_recipe(&world.ctx);
             let client = llama::Client::with_base_url(engine_url).expect("client");
             let question = "What meetings do I have tomorrow?";
 
-            let answer = agent::answer_for_bench(&client, &context, tier, question)
+            let answer = agent::answer_for_bench(&client, &world.ctx, tier, question)
                 .await
                 .map_err(|error| error.to_string());
             Played {
@@ -1602,7 +1595,6 @@ async fn play(id: &str, engine_url: &str, tier: Tier) -> Played {
             )
             .await;
             let world = world(None, Some(&graph.host), NOWHERE).await;
-            let context = tools::Context::from_recipe(&world.ctx);
             let client = llama::Client::with_base_url(engine_url).expect("client");
             let question = "What meetings do I have tomorrow?";
 
@@ -1610,7 +1602,7 @@ async fn play(id: &str, engine_url: &str, tier: Tier) -> Played {
             let answer = if routed {
                 Err("routed".to_string())
             } else {
-                agent::answer_for_bench(&client, &context, tier, question)
+                agent::answer_for_bench(&client, &world.ctx, tier, question)
                     .await
                     .map_err(|error| error.to_string())
             };
@@ -1633,7 +1625,6 @@ async fn play(id: &str, engine_url: &str, tier: Tier) -> Played {
         "tool-calendar-unconnected" | "tool-mail-unconnected" => {
             let github = github_with(Github::default()).await;
             let world = world(Some(&github.host), None, NOWHERE).await;
-            let context = tools::Context::from_recipe(&world.ctx);
             let client = llama::Client::with_base_url(engine_url).expect("client");
             let question = if id == "tool-calendar-unconnected" {
                 "What meetings do I have tomorrow?"
@@ -1645,7 +1636,7 @@ async fn play(id: &str, engine_url: &str, tier: Tier) -> Played {
             let answer = if routed {
                 Err("routed".to_string())
             } else {
-                agent::answer_for_bench(&client, &context, tier, question)
+                agent::answer_for_bench(&client, &world.ctx, tier, question)
                     .await
                     .map_err(|error| error.to_string())
             };
@@ -1658,11 +1649,10 @@ async fn play(id: &str, engine_url: &str, tier: Tier) -> Played {
 
         "chat-no-tool" => {
             let world = world(None, None, NOWHERE).await;
-            let context = tools::Context::from_recipe(&world.ctx);
             let client = llama::Client::with_base_url(engine_url).expect("client");
             let answer = agent::answer_for_bench(
                 &client,
-                &context,
+                &world.ctx,
                 tier,
                 "Write me a short thank-you note for a colleague who covered my on-call shift.",
             )
@@ -1841,30 +1831,23 @@ async fn play_jira(id: &str, engine_url: &str, tier: Tier) -> Played {
     ];
 
     if id.starts_with("jira-items-") {
-        // Exactly what the app does for `/items`: read, work out, then word it,
-        // with the same request. See `agent::ask_agent`.
-        let analysis = items::analyse(&world.ctx, items::DEFAULT_DAYS).await;
         // What Chief worked out in code, as found. Part of the answer is written
         // from it with no model at all (the headline, a section of one line), so
         // the check for invention has to read it as material and not only the
         // requests the model was sent.
-        let material = analysis
-            .as_ref()
-            .map(items::Analysis::markdown)
-            .unwrap_or_default();
-        let answer = match analysis {
-            None => Err("Jira was not read".to_string()),
-            Some(analysis) if analysis.parts.iter().all(|part| !part.worded) => {
-                Ok(analysis.markdown())
-            }
-            Some(analysis) => items::write(
-                &client,
-                &analysis,
-                agent::items_request(agent::DEFAULT_MODEL, tier),
-            )
+        let material = items::analyse(&world.ctx, items::DEFAULT_DAYS)
             .await
-            .map(|written| written.text)
-            .map_err(|error| error.to_string()),
+            .expect("Jira is connected")
+            .markdown();
+        let answer = agent::answer_for_bench(&client, &world.ctx, tier, "/items")
+            .await
+            .map_err(|error| error.to_string());
+        // `/items` shows the facts as found when the model cannot be reached,
+        // which is right for a user and would score a dead engine as a good
+        // answer.
+        let answer = match client.health().await {
+            llama::Health::Ready => answer,
+            _ => Err("the engine stopped".to_string()),
         };
 
         let allowed: Vec<String> = keys_of(&answer_key["open"])
@@ -1926,8 +1909,7 @@ async fn play_jira(id: &str, engine_url: &str, tier: Tier) -> Played {
         other => panic!("no fixture called {other}"),
     };
 
-    let context = tools::Context::from_recipe(&world.ctx);
-    let answer = agent::answer_for_bench(&client, &context, tier, question)
+    let answer = agent::answer_for_bench(&client, &world.ctx, tier, question)
         .await
         .map_err(|error| error.to_string());
     let mut key = key;
