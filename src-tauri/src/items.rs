@@ -32,11 +32,10 @@ use chrono::NaiveDate;
 
 use crate::atlassian;
 use crate::github;
-use crate::integrations;
 use crate::linear;
-use crate::recipe::{self, Reach};
+use crate::recipe;
 use crate::session::GithubSession;
-use crate::sources::{self, Found};
+use crate::sources::{self, JiraIssues};
 
 /// Where an item lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -762,32 +761,6 @@ impl Gathered {
     }
 }
 
-/// Linear issues with their detail, from every connected workspace.
-pub async fn linear_items(context: &impl Reach) -> Found<linear::Item> {
-    let mut found = Found::default();
-
-    let Ok(accounts) = integrations::accounts(context.pool(), integrations::LINEAR).await else {
-        return found;
-    };
-
-    for account in accounts {
-        found.connected = true;
-
-        let Ok(Some(credentials)) = integrations::credentials(context.pool(), account.id).await
-        else {
-            found.fail("Linear has no key saved");
-            continue;
-        };
-
-        match context.linear().items(&credentials.access_token).await {
-            Ok(read) => found.ok_up_to(read, linear::ITEMS_LIMIT),
-            Err(error) => found.fail(error),
-        }
-    }
-
-    found
-}
-
 /// Read everything that is assigned to the user, from every connected source.
 pub async fn gather(context: &recipe::Context) -> Gathered {
     let mut gathered = Gathered {
@@ -799,8 +772,8 @@ pub async fn gather(context: &recipe::Context) -> Gathered {
         connected: false,
     };
 
-    let linear = linear_items(context).await;
-    let jira = sources::jira(context, None).await;
+    let linear = sources::linear_items(context, None).await;
+    let jira = sources::jira(context, JiraIssues::Assigned).await;
 
     for (tracker, connected, answered, full, failed, items) in [
         (
@@ -1083,76 +1056,6 @@ fn pull_of(team: &github::TeamPull) -> Pull {
     }
 }
 
-/// Linear issues assigned to somebody by name, from every connected workspace.
-async fn linear_items_of(context: &impl Reach, name: &str) -> Found<linear::Item> {
-    let mut found = Found::default();
-
-    let Ok(accounts) = integrations::accounts(context.pool(), integrations::LINEAR).await else {
-        return found;
-    };
-
-    for account in accounts {
-        found.connected = true;
-
-        let Ok(Some(credentials)) = integrations::credentials(context.pool(), account.id).await
-        else {
-            found.fail("Linear has no key saved");
-            continue;
-        };
-
-        match context
-            .linear()
-            .items_of(&credentials.access_token, name)
-            .await
-        {
-            Ok(read) => found.ok_up_to(read, linear::ITEMS_LIMIT),
-            Err(error) => found.fail(error),
-        }
-    }
-
-    found
-}
-
-/// Jira issues assigned to somebody by name.
-///
-/// Only over a pasted token: finding a person by name is a lookup the Remote
-/// MCP route has no deterministic tool for, so an account connected that way
-/// is said to be unable rather than asked something it would send to Rovo.
-async fn jira_items_of(context: &impl Reach, name: &str) -> Found<atlassian::Issue> {
-    let mut found = Found::default();
-
-    let Ok(accounts) = integrations::accounts(context.pool(), integrations::ATLASSIAN).await else {
-        return found;
-    };
-
-    for account in accounts {
-        found.connected = true;
-
-        let Ok(Some(credentials)) = integrations::credentials(context.pool(), account.id).await
-        else {
-            found.fail("Jira has no credential saved");
-            continue;
-        };
-
-        match recipe::route(&account, &credentials) {
-            recipe::Route::Rest { site, email } => match context
-                .atlassian_rest()
-                .assigned_to(&site, &email, &credentials.access_token, name)
-                .await
-            {
-                Ok(issues) => found.ok_up_to(issues, atlassian::READ_LIMIT),
-                Err(error) => found.fail(error),
-            },
-            recipe::Route::Mcp => found.fail(
-                "Jira is connected by sign-in, which cannot look up other people; \
-                 connect it with an API token to read theirs",
-            ),
-        }
-    }
-
-    found
-}
-
 /// Everything assigned to one listed person, from whichever sources can say.
 async fn gather_person(
     context: &recipe::Context,
@@ -1174,8 +1077,8 @@ async fn gather_person(
     // somebody's work is worse than no sheet.
     match name {
         Some(name) => {
-            let linear = linear_items_of(context, name).await;
-            let jira = jira_items_of(context, name).await;
+            let linear = sources::linear_items(context, Some(name)).await;
+            let jira = sources::jira(context, JiraIssues::AssignedTo(name)).await;
 
             for (tracker, connected, answered, full, failed, items) in [
                 (

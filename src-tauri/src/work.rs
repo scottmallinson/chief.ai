@@ -32,7 +32,7 @@ use crate::integrations;
 use crate::microsoft;
 use crate::recipe;
 use crate::session::{GithubSession, OutlookSession};
-use crate::sources::{self, Found};
+use crate::sources::{self, Found, JiraIssues};
 use crate::tools::{self, Context, PullRequestState, Whose};
 
 /// The most lines a *question* is handed from any one source. A question about
@@ -214,7 +214,7 @@ pub async fn read(context: &Context, scope: &Scope) -> Work {
                 Some(linear_line(issue, ""))
             }),
             {
-                let mut jira = sources::jira(context, None).await;
+                let mut jira = sources::jira(context, JiraIssues::Assigned).await;
                 if jira.answered {
                     jira_linked_blockers = Some(linked_blockers(&jira.items));
                 }
@@ -261,18 +261,22 @@ pub async fn read(context: &Context, scope: &Scope) -> Work {
                         .then(|| linear_line(issue, &format!("done {}", when(day, today))))
                 },
             ),
-            Reading::of("Jira", sources::jira(context, Some(since)).await, |issue| {
-                let day = resolved_on(issue.resolved.as_deref()?)?;
+            Reading::of(
+                "Jira",
+                sources::jira(context, JiraIssues::ResolvedSince(since)).await,
+                |issue| {
+                    let day = resolved_on(issue.resolved.as_deref()?)?;
 
-                (day >= since).then(|| {
-                    format!(
-                        "{} {} (done {})",
-                        issue.key,
-                        issue.summary,
-                        when(day, today)
-                    )
-                })
-            }),
+                    (day >= since).then(|| {
+                        format!(
+                            "{} {} (done {})",
+                            issue.key,
+                            issue.summary,
+                            when(day, today)
+                        )
+                    })
+                },
+            ),
         ],
         limit,
     );

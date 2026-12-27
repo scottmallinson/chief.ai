@@ -34,6 +34,7 @@ use crate::llama::{self, ChatRequest, Message, Options};
 use crate::microsoft;
 use crate::retrieval;
 use crate::session::{GithubSession, OutlookSession};
+use crate::sources::{self, Found, JiraIssues};
 use crate::{check, clock, corpus, github, integrations, sections};
 
 /// How long a brief may run to. Long enough for a handful of bullets and their
@@ -377,10 +378,21 @@ async fn gather(context: &Context, now: chrono::DateTime<chrono::Local>) -> Gath
             .extend(hits.iter().filter_map(retrieval::line));
     }
 
-    found.assigned = assigned_issues(context).await;
-    let (jira, pages) = atlassian(context).await;
-    found.jira = jira;
-    found.pages = pages;
+    found.assigned = lines(
+        "Linear",
+        sources::linear(context, None).await,
+        crate::linear::describe,
+    );
+    found.jira = lines(
+        "Jira",
+        sources::jira(context, JiraIssues::Assigned).await,
+        crate::atlassian::describe,
+    );
+    found.pages = lines(
+        "Confluence",
+        sources::confluence(context).await,
+        crate::atlassian::rest::describe,
+    );
     found.background = background(context).await;
 
     found
@@ -500,38 +512,18 @@ pub(crate) async fn read_subscriptions_between(
     found
 }
 
-/// What every connected Linear workspace says is assigned and unfinished.
-///
-/// A workspace that will not answer fails that one source, the same rule every
-/// other source in `gather` follows.
-async fn assigned_issues(context: &Context) -> Vec<String> {
-    let Ok(accounts) =
-        crate::integrations::accounts(&context.pool, crate::integrations::LINEAR).await
-    else {
-        return Vec::new();
-    };
-
-    let mut found = Vec::new();
-
-    for account in accounts {
-        let Ok(Some(credentials)) =
-            crate::integrations::credentials(&context.pool, account.id).await
-        else {
-            continue;
-        };
-
-        match context.linear.assigned(&credentials.access_token).await {
-            Ok(assigned) => found.extend(assigned.issues.iter().map(crate::linear::describe)),
-            // Reported without the key, which is a credential.
-            Err(error) => eprintln!("a Linear workspace could not be read: {error}"),
-        }
+/// A source's lines in the brief. What it could not read is left out and said
+/// on stderr, the same rule every other source in [`gather`] follows. A failure
+/// never carries the credential; see [`Found::failed`].
+fn lines<T>(name: &str, found: Found<T>, describe: impl Fn(&T) -> String) -> Vec<String> {
+    for why in &found.failed {
+        eprintln!("{name} could not be read for the brief: {why}");
     }
 
-    found
+    found.items.iter().map(describe).collect()
 }
 
-/// What every connected Atlassian account holds, by whichever route it was
-/// connected.
+/// Where one Atlassian account's reads go, decided from what it stored.
 ///
 /// **The credential decides the transport, not a setting.** An account
 /// connected through the MCP server carries a client minted for it and reads
@@ -539,10 +531,6 @@ async fn assigned_issues(context: &Context) -> Vec<String> {
 /// reads Atlassian's REST API directly. `credential_kind` says which, which is
 /// the column's whole purpose — "explicit, so a pasted credential is not
 /// inferred from which columns happen to be NULL".
-///
-/// A site that will not answer fails that one source, the same rule every
-/// other source in `gather` follows.
-/// Where one account's reads go, decided from what it stored.
 ///
 /// Pure, and separate from the loop, because a branch inside an `async fn`
 /// that reaches two servers is provable only by standing both of them up —
@@ -596,68 +584,6 @@ pub(crate) fn route(
         // documented as what to send as the user half.
         email: account.identity.clone().unwrap_or_default(),
     }
-}
-
-async fn atlassian(context: &Context) -> (Vec<String>, Vec<String>) {
-    let Ok(accounts) =
-        crate::integrations::accounts(&context.pool, crate::integrations::ATLASSIAN).await
-    else {
-        return (Vec::new(), Vec::new());
-    };
-
-    let mut issues = Vec::new();
-    let mut pages = Vec::new();
-
-    for account in accounts {
-        let Ok(Some(credentials)) =
-            crate::integrations::credentials(&context.pool, account.id).await
-        else {
-            continue;
-        };
-
-        let Route::Rest { site, email } = route(&account, &credentials) else {
-            let session = crate::session::AtlassianSession::new(
-                &context.pool,
-                &context.atlassian,
-                account.id,
-            );
-
-            match session.assigned().await {
-                Ok(found) => issues.extend(found.iter().map(crate::atlassian::describe)),
-                Err(error) => eprintln!("an Atlassian account could not be read: {error}"),
-            }
-
-            continue;
-        };
-
-        {
-            match context
-                .atlassian_rest
-                .assigned(&site, &email, &credentials.access_token)
-                .await
-            {
-                Ok(found) => issues.extend(found.iter().map(crate::atlassian::describe)),
-                // Reported without the token, which is a credential.
-                Err(error) => eprintln!("an Atlassian site could not be read: {error}"),
-            }
-
-            match context
-                .atlassian_rest
-                .pages(&site, &email, &credentials.access_token)
-                .await
-            {
-                Ok(found) => pages.extend(found.iter().map(crate::atlassian::rest::describe)),
-                // Confluence is a separate product and a separate permission:
-                // a token that reads Jira may legitimately not reach it, and
-                // that must not cost the Jira half of the same account.
-                Err(error) => {
-                    eprintln!("an Atlassian site's Confluence could not be read: {error}")
-                }
-            }
-        }
-    }
-
-    (issues, pages)
 }
 
 /// The always-loaded corpus files, newest first.
@@ -1717,6 +1643,85 @@ mod tests {
             },
             Scratch(root),
         )
+    }
+
+    /// Two workspaces and two sites, each half broken in its own way: what the
+    /// brief must keep is everything that did answer.
+    #[tokio::test]
+    async fn one_tracker_that_will_not_answer_does_not_cost_the_brief_the_others() {
+        let (mut context, _scratch) = ready("http://127.0.0.1:1", "trackers").await;
+
+        let (linear, asked_linear) = serve(vec![
+            ("HTTP/1.1 500 Internal Server Error", "{}"),
+            (
+                "HTTP/1.1 200 OK",
+                r#"{"data":{"viewer":{"name":"Sam","email":"sam@example.com"},"issues":{"nodes":[
+                    {"identifier":"REC-42","title":"Read Linear","priority":2,
+                     "state":{"name":"In Progress"}}]}}}"#,
+            ),
+        ]);
+        // Jira answers and Confluence does not, which is a token that reaches
+        // one product and not the other.
+        let (jira_only, asked_jira_only) = serve(vec![
+            (
+                "HTTP/1.1 200 OK",
+                r#"{"issues":[{"key":"PROJ-7","fields":{"summary":"Migrate the tenant",
+                    "status":{"name":"In Review"}}}]}"#,
+            ),
+            ("HTTP/1.1 403 Forbidden", "{}"),
+        ]);
+        let (pages_only, asked_pages_only) = serve(vec![
+            ("HTTP/1.1 500 Internal Server Error", "{}"),
+            (
+                "HTTP/1.1 200 OK",
+                r#"{"results":[{"title":"Runbook","url":"/x",
+                    "resultGlobalContainer":{"title":"Platform"}}]}"#,
+            ),
+        ]);
+        context.linear = crate::linear::Client::against(&linear).expect("client");
+
+        for (service, key) in [
+            (integrations::LINEAR, "first"),
+            (integrations::LINEAR, "second"),
+            (
+                integrations::ATLASSIAN,
+                jira_only.trim_start_matches("http://"),
+            ),
+            (
+                integrations::ATLASSIAN,
+                pages_only.trim_start_matches("http://"),
+            ),
+        ] {
+            integrations::save(
+                &context.pool,
+                integrations::NewAccount {
+                    service,
+                    account_key: key,
+                    identity: Some("sam@example.com"),
+                    credential_kind: integrations::API_KEY,
+                    access_token: "token",
+                    refresh_token: None,
+                    expires_at: None,
+                    scopes: None,
+                    client_id: None,
+                    client_secret: None,
+                },
+            )
+            .await
+            .expect("should store a credential");
+        }
+
+        let found = gather(&context, chrono::Local::now()).await;
+
+        assert_eq!(found.assigned, ["REC-42 Read Linear [In Progress]"]);
+        assert_eq!(found.jira, ["PROJ-7 Migrate the tenant [In Review]"]);
+        assert_eq!(found.pages.len(), 1, "{:?}", found.pages);
+        assert!(found.pages[0].contains("Runbook"), "{:?}", found.pages);
+
+        // Once each: reading is what a brief costs the services it reads.
+        assert_eq!(asked_linear.await.expect("linear").len(), 2);
+        assert_eq!(asked_jira_only.await.expect("jira").len(), 2);
+        assert_eq!(asked_pages_only.await.expect("jira").len(), 2);
     }
 
     // ---------------------------------------------------------------------
