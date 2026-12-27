@@ -6,6 +6,7 @@
 //! connected data.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -1083,11 +1084,223 @@ fn asked_at(
     adapter::Adapter::for_tier(tier).assemble(messages, &clock::day_at(now))
 }
 
+/// What answering a question needs besides the question.
+pub(crate) struct Answering<'a> {
+    pub client: &'a Client,
+    pub context: &'a tools::Context,
+    pub engine: &'a engine::Engine,
+    pub model: &'a str,
+}
+
+/// Answer the newest question in `messages`: every step from reading what this
+/// machine already knows to asking the model.
+///
+/// **The app and the benchmark both call this**, so a benchmark measures the
+/// steps a user gets and not a copy of them. What belongs to the window (the
+/// stop button, the event each update is sent on) stays in [`ask_agent`].
+///
+/// `recipe` and `router_client` are futures because most questions need only
+/// one of them. Neither is polled before the step that wants it, so a question
+/// answered from this machine never wakes the router.
+pub(crate) async fn answer_question(
+    answering: Answering<'_>,
+    recipe: impl Future<Output = Option<recipe::Context>>,
+    router_client: impl Future<Output = Option<Client>>,
+    messages: Vec<Turn>,
+    mut on_update: impl FnMut(Update),
+) -> Result<Answer, Error> {
+    let Answering {
+        client,
+        context,
+        engine,
+        model,
+    } = answering;
+
+    // Before the engine, not after it. A question this machine can answer from
+    // its own disk should not wait several seconds for a couple of gigabytes of
+    // weights to be read in order to say something already written down.
+    //
+    // Which of the two paths a question takes is `adapter::strategy_for`'s to
+    // say, from the intent alone. It is the same branch this always made; what
+    // the seam adds is that the decision has a name and a home, so "a read is
+    // answered from local storage" is a property of one function rather than
+    // an emergent fact about an `if let`.
+    if let Some(question) = messages.iter().rfind(|turn| turn.role == Role::User) {
+        let intent = intent::route(&question.content);
+
+        if adapter::strategy_for(intent) == adapter::ExecutionStrategy::DirectContextInjection {
+            if let Some(recipe) = recipe.await {
+                let items = match intent {
+                    Some(intent::Intent::Items) => items::analyse(&recipe, items::DEFAULT_DAYS)
+                        .await
+                        .map(items::Team::Analysis),
+                    Some(intent::Intent::TeamItems) => {
+                        items::analyse_team(&recipe, items::DEFAULT_DAYS).await
+                    }
+                    _ => None,
+                };
+
+                if let Some(items) = items {
+                    return Ok(answer_items(client, engine, model, items, on_update).await);
+                }
+
+                if let Some(answered) =
+                    intent::deliver(&question.content, &recipe, &mut on_update).await
+                {
+                    return Ok(Answer {
+                        content: answered.markdown,
+                        provenance: answered.provenance,
+                    });
+                }
+            }
+        }
+    }
+
+    // A standup is read from GitHub now and written a section at a time, so it
+    // does not go through the router or the tool loop at all. When there is
+    // nothing to write it is answered here, before the engine is started.
+    if is_standup(&messages) {
+        let standup = intent::standup(context).await;
+
+        if let Some(said) = standup_without_a_model(&standup) {
+            return Ok(said);
+        }
+
+        wake(client, engine, &mut on_update).await?;
+
+        return write_standup(client, model, engine.tier(), &standup, on_update).await;
+    }
+
+    // A question the router can place has its source read here, in Rust, and
+    // the model only writes it up with no tools on offer. Everything else, and
+    // every failure, is the tool loop below exactly as it was.
+    let routed = match router_client.await {
+        Some(router_client) => {
+            routed(&messages, context, &router_client, |name| {
+                on_update(Update::Tool {
+                    name: name.to_string(),
+                });
+            })
+            .await
+        }
+        None => None,
+    };
+
+    let (messages, has_material, provenance) = match routed {
+        // **Nothing to write up is answered before the engine is started.** The
+        // read is Rust's and needs no model, so an empty one costs the router
+        // and a request, not a couple of gigabytes of weights read off disk.
+        Some(Routed {
+            nothing: Some(nothing),
+            provenance,
+            ..
+        }) => {
+            return Ok(Answer {
+                content: nothing,
+                provenance: Some(provenance),
+            });
+        }
+        Some(read) => (
+            with_material(messages, &read.material),
+            true,
+            Some(read.provenance),
+        ),
+        None => (messages, false, None),
+    };
+
+    wake(client, engine, &mut on_update).await?;
+
+    let conversation = asked_at(engine.tier(), messages, &chrono::Local::now());
+
+    // A question that arrives with its facts needs no lookup, so the tools are
+    // not offered: Qwen3 1.7B called one instead of writing the standup, and the
+    // catalogue is about 500 tokens of prefill nobody asked to read.
+    let content = respond_offering(
+        client,
+        context,
+        model,
+        conversation,
+        !has_material,
+        on_update,
+    )
+    .await?;
+
+    // No provenance on the tool loop. The tools reach services live, so there
+    // are no stored rows to name and no "to" that would mean anything — and a
+    // footer that appeared on every answer regardless would stop being read.
+    // A routed read is the exception: Rust chose the source and read it, so it
+    // can say which, and that line is what makes a wrong route visible.
+    Ok(Answer {
+        content,
+        provenance,
+    })
+}
+
+/// Start the engine if it is not already up, and wait until it can answer.
+///
+/// The engine gives its memory back when nothing is using it, so it may not be
+/// running. Starting it is a few seconds of reading weights off disk, and the
+/// window is told that is what the wait is.
+async fn wake(
+    client: &Client,
+    engine: &engine::Engine,
+    on_update: &mut impl FnMut(Update),
+) -> Result<(), engine::Error> {
+    if !engine.is_running() {
+        on_update(Update::Waking);
+    }
+
+    engine.start_and_wait(client).await
+}
+
+/// Word what `/items` (or `/items team`) found.
+///
+/// The trackers were read in Rust, which also worked out what moved, what is
+/// blocked and whether each item will make its date; the model only words it.
+/// With nothing for it to word the answer is given here, before the engine
+/// starts, and if the model cannot be reached the same facts are shown as found.
+async fn answer_items(
+    client: &Client,
+    engine: &engine::Engine,
+    model: &str,
+    items: items::Team,
+    mut on_update: impl FnMut(Update),
+) -> Answer {
+    let analysis = match items {
+        items::Team::Said(report) => {
+            return Answer {
+                content: report.markdown,
+                provenance: report.provenance,
+            };
+        }
+        items::Team::Analysis(analysis) => analysis,
+    };
+
+    let mut written = None;
+
+    if analysis.parts.iter().any(|part| part.worded)
+        && wake(client, engine, &mut on_update).await.is_ok()
+    {
+        on_update(Update::Tool {
+            name: "Working out how your items are going".to_string(),
+        });
+        written = items::write(client, &analysis, items_request(model, engine.tier()))
+            .await
+            .ok();
+    }
+
+    Answer {
+        content: written.map_or_else(|| analysis.markdown(), |written| written.text),
+        provenance: analysis.provenance,
+    }
+}
+
 /// Ask the local model to answer the conversation so far.
 ///
 /// The answer is returned whole, and also emitted piece by piece on
 /// [`STREAM_EVENT`] as it is written, tagged with `request_id` so the window
-/// can tell one question from the next.
+/// can tell one question from the next. How it is answered is
+/// [`answer_question`]'s.
 #[tauri::command]
 pub async fn ask_agent<R: Runtime>(
     app: AppHandle<R>,
@@ -1119,218 +1332,24 @@ pub async fn ask_agent<R: Runtime>(
     // again between the wake and the question.
     let _waiting = attention.begin();
 
-    // `/items` (and `/items team`) reads the trackers in Rust, works out what
-    // moved, what is blocked and whether each item will make its date, and only
-    // then asks the model to word it. With nothing assigned it is answered
-    // here, before the engine starts; if the model cannot be reached the same
-    // facts are shown as found.
-    if let Some(question) = messages.iter().rev().find(|turn| turn.role == Role::User) {
-        let routed_to = intent::route(&question.content);
-
-        if matches!(
-            routed_to,
-            Some(intent::Intent::Items | intent::Intent::TeamItems)
-        ) {
-            if let Ok(recipe) = recipe::context(&app).await {
-                let read = if routed_to == Some(intent::Intent::TeamItems) {
-                    match items::analyse_team(&recipe, items::DEFAULT_DAYS).await {
-                        Some(items::Team::Said(report)) => {
-                            return Ok(Answer {
-                                content: report.markdown,
-                                provenance: report.provenance,
-                            });
-                        }
-                        Some(items::Team::Analysis(analysis)) => Some(analysis),
-                        None => None,
-                    }
-                } else {
-                    items::analyse(&recipe, items::DEFAULT_DAYS).await
-                };
-
-                if let Some(analysis) = read {
-                    let provenance = analysis.provenance.clone();
-
-                    if analysis.parts.iter().all(|part| !part.worded) {
-                        return Ok(Answer {
-                            content: analysis.markdown(),
-                            provenance,
-                        });
-                    }
-
-                    let emit = |update| {
-                        let _ = app.emit(
-                            STREAM_EVENT,
-                            StreamEvent {
-                                request_id: request_id.clone(),
-                                update,
-                            },
-                        );
-                    };
-
-                    let engine = app.state::<engine::Engine>();
-                    if !engine.is_running() {
-                        emit(Update::Waking);
-                    }
-
-                    let written = match engine.start_and_wait(&client).await {
-                        Ok(()) => {
-                            emit(Update::Tool {
-                                name: "Working out how your items are going".to_string(),
-                            });
-                            items::write(&client, &analysis, items_request(&model, engine.tier()))
-                                .await
-                                .map(|written| written.text)
-                                .ok()
-                        }
-                        Err(_) => None,
-                    };
-
-                    return Ok(Answer {
-                        content: written.unwrap_or_else(|| analysis.markdown()),
-                        provenance,
-                    });
-                }
-            }
-        }
-    }
-
-    // Before the engine, not after it. A question this machine can answer from
-    // its own disk should not wait several seconds for a couple of gigabytes of
-    // weights to be read in order to say something already written down.
-    //
-    // Which of the two paths a question takes is `adapter::strategy_for`'s to
-    // say, from the intent alone. It is the same branch this always made; what
-    // the seam adds is that the decision has a name and a home, so "a read is
-    // answered from local storage" is a property of one function rather than
-    // an emergent fact about an `if let`.
-    if let Some(question) = messages.iter().rev().find(|turn| turn.role == Role::User) {
-        let strategy = adapter::strategy_for(intent::route(&question.content));
-
-        if strategy == adapter::ExecutionStrategy::DirectContextInjection {
-            if let Ok(recipe) = recipe::context(&app).await {
-                let answered = intent::deliver(&question.content, &recipe, |update| {
-                    let _ = app.emit(
-                        STREAM_EVENT,
-                        StreamEvent {
-                            request_id: request_id.clone(),
-                            update,
-                        },
-                    );
-                })
-                .await;
-
-                if let Some(answered) = answered {
-                    return Ok(Answer {
-                        content: answered.markdown,
-                        provenance: answered.provenance,
-                    });
-                }
-            }
-        }
-    }
-
-    // A standup is read from GitHub now and written a section at a time, so it
-    // does not go through the router or the tool loop at all. When there is
-    // nothing to write it is answered here, before the engine is started.
-    let standup = if is_standup(&messages) {
-        Some(intent::standup(&context).await)
-    } else {
-        None
-    };
-
-    if let Some(said) = standup.as_ref().and_then(standup_without_a_model) {
-        return Ok(said);
-    }
-
-    // **Experimental, and off unless `CHIEF_ROUTER_URL` is set.** A question the
-    // router can place has its source read here, in Rust, and the model only
-    // writes it up with no tools on offer. Everything else, and every failure,
-    // is the tool loop below exactly as it was.
-    if standup.is_none() {
-        crate::embedder::revive(&app).await;
-    }
-    let routed = match router::configured() {
-        Some(router_client) if standup.is_none() => {
-            routed(&messages, &context, &router_client, |name| {
-                let _ = app.emit(
-                    STREAM_EVENT,
-                    StreamEvent {
-                        request_id: request_id.clone(),
-                        update: Update::Tool {
-                            name: name.to_string(),
-                        },
-                    },
-                );
-            })
-            .await
-        }
-        _ => None,
-    };
-
-    // **Nothing to write up is answered before the engine is started.** The read
-    // is Rust's and needs no model, so an empty one costs the router and a
-    // request, not a couple of gigabytes of weights read off disk.
-    if let Some(read) = &routed {
-        if let Some(nothing) = &read.nothing {
-            return Ok(Answer {
-                content: nothing.clone(),
-                provenance: Some(read.provenance.clone()),
-            });
-        }
-    }
-
-    // The engine gives its memory back when nothing is using it, so it may not
-    // be running. Starting it is a few seconds of reading weights off disk, and
-    // the window is told that is what the wait is.
     let engine = app.state::<engine::Engine>();
-    if !engine.is_running() {
-        let _ = app.emit(
-            STREAM_EVENT,
-            StreamEvent {
-                request_id: request_id.clone(),
-                update: Update::Waking,
-            },
-        );
-    }
 
-    engine.start_and_wait(&client).await?;
-
-    if let Some(standup) = &standup {
-        return write_standup(&client, &model, engine.tier(), standup, |update| {
-            let _ = app.emit(
-                STREAM_EVENT,
-                StreamEvent {
-                    request_id: request_id.clone(),
-                    update,
-                },
-            );
-        })
-        .await;
-    }
-
-    let (messages, has_material, provenance) = match routed {
-        Some(read) => (
-            with_material(messages, &read.material),
-            true,
-            Some(read.provenance),
-        ),
-        None => (messages, false, None),
-    };
-
-    let conversation = asked_at(engine.tier(), messages, &chrono::Local::now());
-
-    // A question that arrives with its facts needs no lookup, so the tools are
-    // not offered: Qwen3 1.7B called one instead of writing the standup, and the
-    // catalogue is about 500 tokens of prefill nobody asked to read.
-    let content = respond_offering(
-        &client,
-        &context,
-        &model,
-        conversation,
-        !has_material,
+    answer_question(
+        Answering {
+            client: &client,
+            context: &context,
+            engine: &engine,
+            model: &model,
+        },
+        async { recipe::context(&app).await.ok() },
+        async {
+            crate::embedder::revive(&app).await;
+            router::configured()
+        },
+        messages,
         |update| {
-            // A dropped update costs a frame of the answer, nothing more: the whole
-            // reply is returned from this command regardless.
+            // A dropped update costs a frame of the answer, nothing more: the
+            // whole reply is returned from this command regardless.
             let _ = app.emit(
                 STREAM_EVENT,
                 StreamEvent {
@@ -1340,68 +1359,32 @@ pub async fn ask_agent<R: Runtime>(
             );
         },
     )
-    .await?;
-
-    // No provenance on the tool loop. The tools reach services live, so there
-    // are no stored rows to name and no "to" that would mean anything — and a
-    // footer that appeared on every answer regardless would stop being read.
-    // A routed read is the exception: Rust chose the source and read it, so it
-    // can say which, and that line is what makes a wrong route visible.
-    Ok(Answer {
-        content,
-        provenance,
-    })
+    .await
 }
 
-/// Answer one question the way `ask_agent` does once the engine is up, for the
-/// model benchmark: the same grounding, the same adapter and the same tool
-/// loop, without the Tauri app around them. Routing is left to the caller,
-/// because a routed question never reaches a model and so has nothing to rank.
+/// [`answer_question`] for the model benchmark, which has the sources and a
+/// running engine but no Tauri app around them.
 #[cfg(test)]
 pub(crate) async fn answer_for_bench(
     client: &Client,
-    context: &tools::Context,
+    recipe: &recipe::Context,
     tier: crate::probe::Tier,
     question: &str,
 ) -> Result<String, Error> {
-    let messages = vec![turn(Role::User, question)];
-
-    if is_standup(&messages) {
-        let standup = intent::standup(context).await;
-
-        return match standup_without_a_model(&standup) {
-            Some(said) => Ok(said.content),
-            None => write_standup(client, DEFAULT_MODEL, tier, &standup, |_| {})
-                .await
-                .map(|answer| answer.content),
-        };
-    }
-
-    // The router, when the benchmark has started an embedding server for it.
-    let routed = match router::configured() {
-        Some(router_client) => routed(&messages, context, &router_client, |_| {}).await,
-        _ => None,
-    };
-    if let Some(nothing) = routed.as_ref().and_then(|read| read.nothing.clone()) {
-        return Ok(nothing);
-    }
-
-    let (messages, has_material) = match routed {
-        Some(read) => (with_material(messages, &read.material), true),
-        None => (messages, false),
-    };
-
-    let conversation = asked_at(tier, messages, &chrono::Local::now());
-
-    respond_offering(
-        client,
-        context,
-        DEFAULT_MODEL,
-        conversation,
-        !has_material,
+    answer_question(
+        Answering {
+            client,
+            context: &tools::Context::from_recipe(recipe),
+            engine: &engine::Engine::already_running(tier),
+            model: DEFAULT_MODEL,
+        },
+        async { Some(recipe.clone()) },
+        async { router::configured() },
+        vec![turn(Role::User, question)],
         |_| {},
     )
     .await
+    .map(|answer| answer.content)
 }
 
 /// How one section of an `/items` answer is asked of the model. The app and
@@ -3317,6 +3300,89 @@ mod orchestration_tests {
         .expect("routed");
 
         assert_eq!(read.nothing, None);
+    }
+
+    /// Ask through the whole path with a router in place, keeping the updates.
+    async fn ask_routed(
+        engine: &engine::Engine,
+        client: &Client,
+        router_host: &str,
+        github_host: &str,
+    ) -> (Result<Answer, Error>, Vec<Update>) {
+        let context = context_connected_to(github_host).await;
+        let mut updates = Vec::new();
+        let answer = answer_question(
+            Answering {
+                client,
+                context: &context,
+                engine,
+                model: MODEL,
+            },
+            async { panic!("a question with no written route reads no recipe") },
+            async { Client::with_base_url(router_host).ok() },
+            vec![turn(Role::User, "Which pull requests need me?")],
+            |update| updates.push(update),
+        )
+        .await;
+
+        (answer, updates)
+    }
+
+    /// The engine here has nothing to start, so needing it is an error.
+    #[tokio::test]
+    async fn a_routed_read_that_found_nothing_never_starts_the_engine() {
+        let (router_host, _router) = serve(vec![("HTTP/1.1 200 OK", places_on_github())]);
+        let (github_host, _github) = serve(vec![(
+            "HTTP/1.1 200 OK",
+            r#"{ "total_count": 0, "items": [] }"#,
+        )]);
+        let client = Client::with_base_url("http://127.0.0.1:1").expect("loopback");
+
+        let (answer, updates) = ask_routed(
+            &engine::Engine::stopped(),
+            &client,
+            &router_host,
+            &github_host,
+        )
+        .await;
+        let answer = answer.expect("answered in code");
+
+        assert!(answer.content.starts_with("Nothing found in"));
+        assert!(answer
+            .provenance
+            .is_some_and(|said| said.starts_with("Read just now:")));
+        assert!(!updates.contains(&Update::Waking), "{updates:?}");
+    }
+
+    #[tokio::test]
+    async fn a_routed_read_is_written_up_with_its_facts_and_no_tools() {
+        let (router_host, _router) = serve(vec![("HTTP/1.1 200 OK", places_on_github())]);
+        let (github_host, _github) = serve(vec![("HTTP/1.1 200 OK", SEARCH_RESULTS)]);
+        let (model_host, model) = serve(vec![
+            ("HTTP/1.1 200 OK", "{}".to_string()),
+            ("HTTP/1.1 200 OK", answers()),
+        ]);
+        let client = Client::with_base_url(&model_host).expect("loopback");
+
+        let (answer, updates) = ask_routed(
+            &engine::Engine::already_running(crate::probe::Tier::Standard),
+            &client,
+            &router_host,
+            &github_host,
+        )
+        .await;
+        let answer = answer.expect("an answer");
+
+        assert_eq!(answer.content, ANSWER);
+        assert!(answer.provenance.is_some(), "a routed read says its source");
+        assert!(matches!(updates.first(), Some(Update::Tool { .. })));
+
+        let asked = model.await.expect("the model should be asked");
+        let body = body_of(&asked[1]);
+        let said = body["messages"].to_string();
+        assert!(body.get("tools").is_none(), "{body}");
+        assert!(said.contains("Add the tool calling orchestrator"), "{said}");
+        assert!(said.contains("Which pull requests need me?"), "{said}");
     }
 
     /// The embedding server's reply that places a question on the calendar.

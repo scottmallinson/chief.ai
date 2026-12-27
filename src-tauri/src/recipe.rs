@@ -82,6 +82,7 @@ const AGENTS: &str = "context/agents/";
 /// What a recipe needs. Passed explicitly rather than reached for through the
 /// Tauri app, so a whole brief runs in a test against an in-memory database and
 /// stub servers — the pattern `daemon::run_once` already establishes.
+#[derive(Clone)]
 pub struct Context {
     pub pool: SqlitePool,
     pub github: github::Client,

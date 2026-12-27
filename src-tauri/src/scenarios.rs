@@ -507,6 +507,171 @@ fn local(stamp: &str) -> DateTime<Local> {
 }
 
 // ---------------------------------------------------------------------------
+// The question box: what each question is allowed to wake
+// ---------------------------------------------------------------------------
+
+mod question {
+    use super::*;
+
+    use crate::agent::{answer_question, Answer, Answering, Error, Turn, Update, DEFAULT_MODEL};
+    use crate::engine::Engine;
+    use crate::llama::Role;
+    use crate::probe::Tier;
+    use crate::tools;
+
+    /// Ask as the window does, keeping what the window was told on the way.
+    /// `routes` says whether the question may get as far as the router.
+    async fn ask(
+        world: &World,
+        engine: &Engine,
+        client: &llama::Client,
+        question: &str,
+        routes: bool,
+    ) -> (Result<Answer, Error>, Vec<Update>) {
+        let mut updates = Vec::new();
+        let answer = answer_question(
+            Answering {
+                client,
+                context: &tools::Context::from_recipe(&world.ctx),
+                engine,
+                model: DEFAULT_MODEL,
+            },
+            async { Some(world.ctx.clone()) },
+            async {
+                assert!(routes, "{question} woke the router");
+                None
+            },
+            vec![Turn {
+                role: Role::User,
+                content: question.to_string(),
+            }],
+            |update| updates.push(update),
+        )
+        .await;
+
+        (answer, updates)
+    }
+
+    fn unreachable_model() -> llama::Client {
+        llama::Client::with_base_url(NOWHERE).expect("client")
+    }
+
+    /// A GitHub holding two issues of the user's: one alone is written in code.
+    async fn two_issues() -> Mock {
+        let issue = |number: u64, title: &str| {
+            json!({
+                "number": number,
+                "title": title,
+                "state": "open",
+                "html_url": format!("https://github.com/acme/api/issues/{number}"),
+                "repository_url": "https://api.github.com/repos/acme/api",
+                "updated_at": "2026-08-19T14:00:00Z",
+            })
+        };
+
+        github_with(Github {
+            issues: search(&[
+                issue(41, "Rotate the keys"),
+                issue(42, "Page the audit log"),
+            ]),
+            ..Github::default()
+        })
+        .await
+    }
+
+    /// The engine here has nothing to start, so needing it is an error, and
+    /// asking for the router is a panic.
+    #[tokio::test]
+    async fn what_this_machine_can_answer_wakes_neither_the_engine_nor_the_router() {
+        let world = world(None, None, NOWHERE).await;
+
+        for question in ["/items", "/items team", "/team", "/log", "Draft my standup"] {
+            let (answer, updates) = ask(
+                &world,
+                &Engine::stopped(),
+                &unreachable_model(),
+                question,
+                false,
+            )
+            .await;
+
+            let answer = answer.unwrap_or_else(|error| panic!("{question}: {error}"));
+            assert!(!answer.content.is_empty(), "{question}");
+            assert!(
+                !updates.contains(&Update::Waking),
+                "{question}: {updates:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_window_is_told_when_a_question_has_to_start_the_engine() {
+        let world = world(None, None, NOWHERE).await;
+
+        let (answer, updates) = ask(
+            &world,
+            &Engine::stopped(),
+            &unreachable_model(),
+            "Tell me a joke",
+            true,
+        )
+        .await;
+
+        assert!(matches!(answer, Err(Error::Starting(_))), "{answer:?}");
+        assert_eq!(updates, vec![Update::Waking]);
+    }
+
+    #[tokio::test]
+    async fn items_are_worded_by_the_model_and_shown_as_found_without_it() {
+        let github = two_issues().await;
+        let world = world(Some(&github.host), None, NOWHERE).await;
+        let model =
+            model_saying("- acme/api#41 has not moved.\n- acme/api#42 has not moved.").await;
+        let client = llama::Client::with_base_url(&model.host).expect("client");
+
+        let (worded, updates) = ask(
+            &world,
+            &Engine::already_running(Tier::Standard),
+            &client,
+            "/items",
+            false,
+        )
+        .await;
+        let worded = worded.expect("an answer");
+
+        assert!(
+            worded.content.contains("has not moved"),
+            "{}",
+            worded.content
+        );
+        assert_eq!(
+            updates,
+            vec![Update::Tool {
+                name: "Working out how your items are going".to_string()
+            }]
+        );
+
+        let (found, updates) = ask(
+            &world,
+            &Engine::stopped(),
+            &unreachable_model(),
+            "/items",
+            false,
+        )
+        .await;
+        let found = found.expect("a dead engine must not cost the facts");
+
+        assert!(
+            found.content.contains("Rotate the keys"),
+            "{}",
+            found.content
+        );
+        assert_eq!(found.provenance, worded.provenance);
+        assert_eq!(updates, vec![Update::Waking]);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Engineering manager: back to back, and needs to be right about the next one
 // ---------------------------------------------------------------------------
 
