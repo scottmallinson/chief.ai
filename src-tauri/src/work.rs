@@ -189,115 +189,146 @@ fn part(readings: Vec<Reading>, limit: usize) -> Part {
     part
 }
 
-/// Read everything, one source after another.
+/// Read everything, every service at the same time.
 ///
-/// Sequential rather than joined: the reads are a few hundred milliseconds
-/// each against a model that takes tens of seconds, and a fixed order is what
-/// lets a stub server be scripted.
+/// **One service's own requests still go one after another.** GitHub asks for
+/// that, and it means an answer waits for the slowest service rather than for
+/// all of them added up. The lists are put together afterwards in a fixed
+/// order, so what the model reads does not depend on who answered first.
 pub async fn read(context: &Context, scope: &Scope) -> Work {
     let now = Local::now();
     let today = now.date_naive();
     let limit = scope.limit;
+    let since = scope.done_since;
 
-    let mut jira_linked_blockers = None;
+    let (github, linear, jira, outlook, subscribed) = tokio::join!(
+        read_github(context, since, today),
+        async {
+            (
+                sources::linear(context, None).await,
+                sources::linear(context, Some(since)).await,
+            )
+        },
+        async {
+            (
+                sources::jira(context, JiraIssues::Assigned).await,
+                sources::jira(context, JiraIssues::ResolvedSince(since)).await,
+            )
+        },
+        async {
+            if scope.day {
+                Some((
+                    outlook_meetings(context, now).await,
+                    unread_mail(context).await,
+                ))
+            } else {
+                None
+            }
+        },
+        async {
+            if scope.day {
+                Some(sources::subscribed(context, now).await)
+            } else {
+                None
+            }
+        },
+    );
+    let (linear_open, linear_done) = linear;
+    let (mut jira_open, jira_done) = jira;
+
+    let jira_linked_blockers = jira_open
+        .answered
+        .then(|| linked_blockers(&jira_open.items));
+    // Only some lines can be shown, so the ones a question about blocked,
+    // overdue or in-progress work needs come first.
+    jira_open
+        .items
+        .sort_by_key(|issue| crate::atlassian::urgency(issue, today));
+
     let open = part(
         vec![
-            pull_requests(context, PullRequestState::Open, Whose::Mine, |pr| {
-                Some(describe(
-                    pr,
-                    if pr["draft"] == true { ", draft" } else { "" },
-                ))
+            github.open,
+            github.issues,
+            Reading::of("Linear", linear_open, |issue| Some(linear_line(issue, ""))),
+            Reading::of("Jira", jira_open, |issue| {
+                Some(crate::atlassian::describe_with_facts(issue, today))
             })
-            .await,
-            github_issues(context).await,
-            Reading::of("Linear", sources::linear(context, None).await, |issue| {
-                Some(linear_line(issue, ""))
-            }),
-            {
-                let mut jira = sources::jira(context, JiraIssues::Assigned).await;
-                if jira.answered {
-                    jira_linked_blockers = Some(linked_blockers(&jira.items));
-                }
-                // Only some lines can be shown, so the ones a question about
-                // blocked, overdue or in-progress work needs come first.
-                jira.items
-                    .sort_by_key(|issue| crate::atlassian::urgency(issue, today));
-                Reading::of("Jira", jira, |issue| {
-                    Some(crate::atlassian::describe_with_facts(issue, today))
-                })
-                .up_to(limit.max(usize::from(recipe::PER_SOURCE)))
-            },
+            .up_to(limit.max(usize::from(recipe::PER_SOURCE))),
         ],
         limit,
     );
 
-    let reviews = part(
-        vec![
-            pull_requests(context, PullRequestState::Open, Whose::Reviewing, |pr| {
-                Some(describe(pr, ""))
-            })
-            .await,
-        ],
-        limit,
-    );
-
-    let since = scope.done_since;
     let done = part(
         vec![
-            merged_pull_requests(context, since, |pr| {
-                let merged = merged_on(pr["merged_at"].as_str()?)?;
+            github.merged,
+            Reading::of("Linear", linear_done, |issue| {
+                let day = merged_on(issue.completed_at.as_deref()?)?;
 
-                (merged >= since)
-                    .then(|| describe(pr, &format!(", merged {}", when(merged, today))))
-            })
-            .await,
-            Reading::of(
-                "Linear",
-                sources::linear(context, Some(since)).await,
-                |issue| {
-                    let day = merged_on(issue.completed_at.as_deref()?)?;
+                (day >= since).then(|| linear_line(issue, &format!("done {}", when(day, today))))
+            }),
+            Reading::of("Jira", jira_done, |issue| {
+                let day = resolved_on(issue.resolved.as_deref()?)?;
 
-                    (day >= since)
-                        .then(|| linear_line(issue, &format!("done {}", when(day, today))))
-                },
-            ),
-            Reading::of(
-                "Jira",
-                sources::jira(context, JiraIssues::ResolvedSince(since)).await,
-                |issue| {
-                    let day = resolved_on(issue.resolved.as_deref()?)?;
-
-                    (day >= since).then(|| {
-                        format!(
-                            "{} {} (done {})",
-                            issue.key,
-                            issue.summary,
-                            when(day, today)
-                        )
-                    })
-                },
-            ),
+                (day >= since).then(|| {
+                    format!(
+                        "{} {} (done {})",
+                        issue.key,
+                        issue.summary,
+                        when(day, today)
+                    )
+                })
+            }),
         ],
         limit,
     );
 
-    let (meetings, mail) = if scope.day {
-        (
-            part(day_meetings(context, now).await, limit),
-            part(vec![unread_mail(context).await], limit),
-        )
-    } else {
-        (Part::default(), Part::default())
+    let (meetings, mail) = match (outlook, subscribed) {
+        (Some((outlook, mail)), Some(subscribed)) => (
+            part(day_meetings(outlook, subscribed, now), limit),
+            part(vec![mail], limit),
+        ),
+        _ => (Part::default(), Part::default()),
     };
 
     Work {
         jira_linked_blockers,
         open,
-        reviews,
+        reviews: part(vec![github.reviews], limit),
         done,
         meetings,
         mail,
         done_since: Some(since),
+    }
+}
+
+/// Everything GitHub is asked for one overview.
+struct FromGithub {
+    open: Reading,
+    issues: Reading,
+    reviews: Reading,
+    merged: Reading,
+}
+
+async fn read_github(context: &Context, since: NaiveDate, today: NaiveDate) -> FromGithub {
+    FromGithub {
+        open: pull_requests(context, PullRequestState::Open, Whose::Mine, |pr| {
+            Some(describe(
+                pr,
+                if pr["draft"] == true { ", draft" } else { "" },
+            ))
+        })
+        .await,
+        issues: github_issues(context).await,
+        reviews: pull_requests(context, PullRequestState::Open, Whose::Reviewing, |pr| {
+            Some(describe(pr, ""))
+        })
+        .await,
+        merged: merged_pull_requests(context, since, |pr| {
+            let merged = merged_on(pr["merged_at"].as_str()?)?;
+
+            (merged >= since).then(|| describe(pr, &format!(", merged {}", when(merged, today))))
+        })
+        .await,
     }
 }
 
@@ -516,11 +547,9 @@ async fn github_issues(context: &Context) -> Reading {
     })
 }
 
-/// Today's meetings from Outlook and from subscribed calendars, in the order
-/// the day happens, minus the ones that have finished.
-async fn day_meetings(context: &Context, now: DateTime<Local>) -> Vec<Reading> {
+/// Today's meetings from every Outlook account, not yet in order.
+async fn outlook_meetings(context: &Context, now: DateTime<Local>) -> Reading {
     let (from, to) = recipe::today_at(&now);
-    let mut lines = Vec::new();
     let mut outlook = Reading::absent("Outlook");
 
     let accounts = integrations::accounts(&context.pool, integrations::MICROSOFT)
@@ -531,17 +560,26 @@ async fn day_meetings(context: &Context, now: DateTime<Local>) -> Vec<Reading> {
         let session = OutlookSession::new(&context.pool, &context.microsoft, account.id);
 
         match session.events(&from, &to, recipe::CALENDAR_LIMIT).await {
-            Ok(events) => {
-                outlook.lines.get_or_insert_with(Vec::new);
-                lines.extend(events.iter().map(recipe::describe_event));
-            }
+            Ok(events) => outlook
+                .lines
+                .get_or_insert_with(Vec::new)
+                .extend(events.iter().map(recipe::describe_event)),
             Err(error) => outlook.failed.push(error.to_string()),
         }
     }
 
-    let subscribed = sources::subscribed(context, now).await;
-    let calendar_failed = subscribed.failed.clone();
-    let calendar_answered = subscribed.answered;
+    outlook
+}
+
+/// Today's meetings from Outlook and from subscribed calendars, in the order
+/// the day happens, minus the ones that have finished.
+fn day_meetings(
+    mut outlook: Reading,
+    subscribed: Found<microsoft::Event>,
+    now: DateTime<Local>,
+) -> Vec<Reading> {
+    let outlook_answered = outlook.lines.is_some();
+    let mut lines = outlook.lines.take().unwrap_or_default();
     lines.extend(subscribed.items.iter().map(recipe::describe_event));
 
     recipe::tidy_agenda(&mut lines);
@@ -550,26 +588,23 @@ async fn day_meetings(context: &Context, now: DateTime<Local>) -> Vec<Reading> {
     // The lines are one agenda; saying which calendar each came from would be
     // the reader doing the merge Chief is for. They are credited to the first
     // source that answered, and every failure is still named.
-    let mut readings = Vec::new();
     let mut agenda = Some(lines);
 
-    if outlook.lines.is_some() {
+    if outlook_answered {
         outlook.lines = agenda.take();
     }
-    readings.push(outlook);
 
-    readings.push(Reading {
-        name: "Calendar",
-        lines: if calendar_answered {
-            Some(agenda.take().unwrap_or_default())
-        } else {
-            None
+    vec![
+        outlook,
+        Reading {
+            name: "Calendar",
+            lines: subscribed
+                .answered
+                .then(|| agenda.take().unwrap_or_default()),
+            failed: subscribed.failed,
+            ..Reading::default()
         },
-        failed: calendar_failed,
-        ..Reading::default()
-    });
-
-    readings
+    ]
 }
 
 /// Unread mail as `sender: subject`, from every Outlook account.
@@ -697,6 +732,7 @@ mod tests {
     use super::*;
     use crate::db::test_support::migrated_pool;
     use crate::llama::test_support::serve;
+    use crate::sources::test_support::{read_together, Everything};
 
     fn date(y: i32, m: u32, d: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(y, m, d).expect("a date")
@@ -1183,5 +1219,49 @@ mod tests {
         assert!(work.done.is_unread(), "{:?}", work.done);
         assert_eq!(work.open.unread[0].0, "Linear");
         assert!(work.as_tool_result().is_none());
+    }
+
+    #[tokio::test]
+    async fn every_service_is_read_at_the_same_time_and_the_order_stays() {
+        let services = Everything::start();
+        let context = Context {
+            pool: migrated_pool().await,
+            github: github::Client::against(&services.github.host).expect("client"),
+            microsoft: microsoft::Client::against(&services.outlook.host).expect("client"),
+            calendar: crate::calendar::Client::insecure().expect("client"),
+            linear: crate::linear::Client::against(&services.linear.host).expect("client"),
+            atlassian: crate::atlassian::Client::new().expect("client"),
+            atlassian_rest: crate::atlassian::rest::Rest::new().expect("client"),
+        };
+        services.connect(&context.pool).await;
+
+        let work = read_together(
+            &services,
+            read(
+                &context,
+                &Scope {
+                    done_since: last_week(Local::now().date_naive()),
+                    day: true,
+                    limit: MOST,
+                },
+            ),
+        )
+        .await;
+
+        assert_eq!(work.open.read, ["GitHub", "GitHub", "Linear", "Jira"]);
+        let starts: Vec<&str> = work
+            .open
+            .lines
+            .iter()
+            .filter_map(|line| line.split_whitespace().next())
+            .collect();
+        assert_eq!(starts, ["My", "An", "REC-42", "PROJ-7"]);
+        assert_eq!(work.reviews.lines, ["Review me (acme/api#2)"]);
+        assert_eq!(
+            work.done.lines,
+            ["Merged already (acme/api#3, merged today)"]
+        );
+        assert_eq!(work.meetings.lines.len(), 2, "{:?}", work.meetings.lines);
+        assert_eq!(work.mail.lines.len(), 1, "{:?}", work.mail.lines);
     }
 }

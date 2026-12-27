@@ -278,30 +278,91 @@ impl Gathered {
 /// Every source is optional and a source that fails is skipped rather than
 /// fatal — a brief with a calendar and no mail is worth having, and an Outlook
 /// token that expired overnight should not cost the user their morning.
+///
+/// Every service is read at the same time, and each one's own requests go one
+/// after another; see [`crate::work::read`]. The order of the brief is set
+/// here, never by who answered first.
 async fn gather(context: &Context, now: chrono::DateTime<chrono::Local>) -> Gathered {
-    let mut found = Gathered::default();
-
-    let (from, to) = today_at(&now);
-
-    // Subscriptions first: they need no sign-in, so on most machines this is
-    // the only calendar there is. Merged into the same agenda as Outlook, so
-    // the brief never has to know which kind an entry came from.
-    found.agenda.extend(
-        subscribed_events_at(context, now)
-            .await
-            .iter()
-            .map(describe_event),
+    let (subscribed, (events, inbox), (mine, waiting, issues), assigned, (jira, pages)) = tokio::join!(
+        subscribed_events_at(context, now),
+        gather_outlook(context, now),
+        gather_github(context),
+        sources::linear(context, None),
+        // One after the other, because they are the same Atlassian account.
+        async {
+            (
+                sources::jira(context, JiraIssues::Assigned).await,
+                sources::confluence(context).await,
+            )
+        },
     );
+
+    // One agenda, in the order the day happens. Each calendar is in order
+    // already, but one is added after another, so a family calendar ahead of
+    // an Outlook one would put the 17:30 parents' evening above the 09:00
+    // stand-up. The same meeting on two calendars is one line, and the list is
+    // held to a day's worth so that one very full calendar cannot push the
+    // whole block over the prompt budget, which would drop it entirely. The
+    // brief never has to know which kind of calendar an entry came from.
+    let mut agenda = subscribed
+        .iter()
+        .chain(&events)
+        .map(describe_event)
+        .collect();
+    tidy_agenda(&mut agenda);
+
+    // **Through `retrieval`, which knows what a row says.** This read
+    // `work_log::fetch` and took `summary`, which was a model-written sentence
+    // until deterministic ingestion made it a state word — after which every
+    // bullet of the brief's material was the single word "merged". The model
+    // was told to name pull requests exactly as they appear and given nothing
+    // to name, so it invented them. `retrieval::line` is the same renderer the
+    // chat answers use, so a logged item reads the same wherever it appears.
+    //
+    // **Every logged row, not one category.** An entry the user typed by hand
+    // carries the default category and belongs under this heading as much as a
+    // merged pull request does; filtering to shipped rows would have dropped
+    // it silently. Which rows a brief should carry is a question about the
+    // brief rather than about this defect, and REC-9 is where it belongs.
+    let shipped = retrieval::latest(&context.pool, PER_SOURCE.into())
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter_map(retrieval::line)
+        .collect();
+
+    Gathered {
+        agenda,
+        waiting,
+        mine,
+        issues,
+        shipped,
+        inbox,
+        assigned: lines("Linear", assigned, crate::linear::describe),
+        jira: lines("Jira", jira, crate::atlassian::describe),
+        pages: lines("Confluence", pages, crate::atlassian::rest::describe),
+        background: background(context).await,
+    }
+}
+
+/// The day's events and the unread mail, from every Outlook account.
+async fn gather_outlook(
+    context: &Context,
+    now: chrono::DateTime<chrono::Local>,
+) -> (Vec<microsoft::Event>, Vec<String>) {
+    let (from, to) = today_at(&now);
+    let mut agenda = Vec::new();
+    let mut inbox = Vec::new();
 
     for account in outlook_accounts(context).await {
         let session = OutlookSession::new(&context.pool, &context.microsoft, account);
 
         if let Ok(events) = session.events(&from, &to, CALENDAR_LIMIT).await {
-            found.agenda.extend(events.iter().map(describe_event));
+            agenda.extend(events);
         }
 
         if let Ok(messages) = session.messages(PER_SOURCE).await {
-            found.inbox.extend(
+            inbox.extend(
                 messages
                     .iter()
                     .filter(|one| one.unread)
@@ -309,6 +370,16 @@ async fn gather(context: &Context, now: chrono::DateTime<chrono::Local>) -> Gath
             );
         }
     }
+
+    (agenda, inbox)
+}
+
+/// The user's open pull requests, the ones waiting on them and their issues,
+/// from every GitHub account.
+async fn gather_github(context: &Context) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let mut mine = Vec::new();
+    let mut waiting = Vec::new();
+    let mut assigned = Vec::new();
 
     for account in github_accounts(context).await {
         let session = GithubSession::new(&context.pool, &context.github, account);
@@ -325,7 +396,7 @@ async fn gather(context: &Context, now: chrono::DateTime<chrono::Local>) -> Gath
             // What is holding each one up comes from a second, separate read,
             // so a failure there costs the annotation and not the pull request.
             let blockers = session.blockers(PER_SOURCE).await.unwrap_or_default();
-            found.mine.extend(
+            mine.extend(
                 open.iter()
                     .map(|one| describe_own_pull_request(one, &blockers)),
             );
@@ -341,61 +412,15 @@ async fn gather(context: &Context, now: chrono::DateTime<chrono::Local>) -> Gath
             )
             .await
         {
-            found
-                .waiting
-                .extend(reviewing.iter().map(describe_pull_request));
+            waiting.extend(reviewing.iter().map(describe_pull_request));
         }
 
         if let Ok(issues) = session.assigned_issues(PER_SOURCE).await {
-            found.issues.extend(issues.iter().map(describe_issue));
+            assigned.extend(issues.iter().map(describe_issue));
         }
     }
 
-    // One agenda, in the order the day happens. Each calendar is in order
-    // already, but they are read one after another, so a family calendar read
-    // before an Outlook one would put the 17:30 parents' evening above the
-    // 09:00 stand-up. The same meeting on two calendars is one line, and the
-    // list is held to a day's worth so that one very full calendar cannot push
-    // the whole block over the prompt budget, which would drop it entirely.
-    tidy_agenda(&mut found.agenda);
-
-    // **Through `retrieval`, which knows what a row says.** This read
-    // `work_log::fetch` and took `summary`, which was a model-written sentence
-    // until deterministic ingestion made it a state word — after which every
-    // bullet of the brief's material was the single word "merged". The model
-    // was told to name pull requests exactly as they appear and given nothing
-    // to name, so it invented them. `retrieval::line` is the same renderer the
-    // chat answers use, so a logged item reads the same wherever it appears.
-    //
-    // **Every logged row, not one category.** An entry the user typed by hand
-    // carries the default category and belongs under this heading as much as a
-    // merged pull request does; filtering to shipped rows would have dropped
-    // it silently. Which rows a brief should carry is a question about the
-    // brief rather than about this defect, and REC-9 is where it belongs.
-    if let Ok(hits) = retrieval::latest(&context.pool, PER_SOURCE.into()).await {
-        found
-            .shipped
-            .extend(hits.iter().filter_map(retrieval::line));
-    }
-
-    found.assigned = lines(
-        "Linear",
-        sources::linear(context, None).await,
-        crate::linear::describe,
-    );
-    found.jira = lines(
-        "Jira",
-        sources::jira(context, JiraIssues::Assigned).await,
-        crate::atlassian::describe,
-    );
-    found.pages = lines(
-        "Confluence",
-        sources::confluence(context).await,
-        crate::atlassian::rest::describe,
-    );
-    found.background = background(context).await;
-
-    found
+    (mine, waiting, assigned)
 }
 
 /// The time an agenda line starts. `None` for an all-day line or one with no
@@ -1643,6 +1668,40 @@ mod tests {
             },
             Scratch(root),
         )
+    }
+
+    #[tokio::test]
+    async fn a_brief_reads_every_service_at_the_same_time() {
+        let services = crate::sources::test_support::Everything::start();
+        let (mut context, _scratch) = ready("http://127.0.0.1:1", "together").await;
+        context.github = github::Client::against(&services.github.host).expect("client");
+        context.microsoft = microsoft::Client::against(&services.outlook.host).expect("client");
+        context.calendar = crate::calendar::Client::insecure().expect("client");
+        context.linear = crate::linear::Client::against(&services.linear.host).expect("client");
+        services.connect(&context.pool).await;
+
+        let found = crate::sources::test_support::read_together(
+            &services,
+            gather(&context, chrono::Local::now()),
+        )
+        .await;
+
+        assert_eq!(found.agenda.len(), 2, "{:?}", found.agenda);
+        assert_eq!(found.inbox.len(), 1, "{:?}", found.inbox);
+        assert!(
+            found.mine[0].contains("My pull request"),
+            "{:?}",
+            found.mine
+        );
+        assert!(
+            found.waiting[0].contains("Review me"),
+            "{:?}",
+            found.waiting
+        );
+        assert!(found.issues[0].contains("An issue"), "{:?}", found.issues);
+        assert_eq!(found.assigned, ["REC-42 Read Linear [In Progress]"]);
+        assert_eq!(found.jira, ["PROJ-7 Migrate the tenant [In Review]"]);
+        assert_eq!(found.pages.len(), 1, "{:?}", found.pages);
     }
 
     /// Two workspaces and two sites, each half broken in its own way: what the

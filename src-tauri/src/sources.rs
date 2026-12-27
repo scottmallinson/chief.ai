@@ -268,6 +268,308 @@ pub async fn subscribed(
     found
 }
 
+/// Every service at once, for the tests of what reads them all.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use sqlx::SqlitePool;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::Barrier;
+
+    use crate::integrations::{self, NewAccount};
+    use crate::llama::test_support::reserve;
+
+    /// One stand-in service, and what it saw.
+    pub struct Service {
+        pub host: String,
+        asked: Arc<AtomicUsize>,
+        most: Arc<AtomicUsize>,
+    }
+
+    impl Service {
+        /// How many requests it was sent.
+        pub fn asked(&self) -> usize {
+            self.asked.load(Ordering::SeqCst)
+        }
+
+        /// The most requests it had in hand at the same moment.
+        pub fn most_at_once(&self) -> usize {
+            self.most.load(Ordering::SeqCst)
+        }
+    }
+
+    /// The services, which **answer nothing until all of them have been asked**.
+    ///
+    /// Reading one after another therefore never finishes, however quick the
+    /// machine, so a test of reading them together needs no stopwatch. GitHub
+    /// is also the slowest to answer, so an answer put together in the order
+    /// the replies came in has GitHub last.
+    pub struct Everything {
+        pub github: Service,
+        pub outlook: Service,
+        pub calendar: Service,
+        pub linear: Service,
+        pub atlassian: Service,
+        /// Whether Outlook and the calendar are connected at all.
+        calendars: bool,
+    }
+
+    impl Everything {
+        pub fn start() -> Self {
+            Self::new(true)
+        }
+
+        /// GitHub and the trackers, for what reads only work items.
+        pub fn without_calendars() -> Self {
+            Self::new(false)
+        }
+
+        fn new(calendars: bool) -> Self {
+            let all_asked = Arc::new(Barrier::new(if calendars { 5 } else { 3 }));
+            let service = |answer, delay| start(answer, delay, all_asked.clone());
+
+            Self {
+                github: service(github, 60),
+                outlook: service(outlook, 5),
+                calendar: service(calendar, 5),
+                linear: service(linear, 5),
+                atlassian: service(atlassian, 5),
+                calendars,
+            }
+        }
+
+        fn connected(&self) -> Vec<(&'static str, &Service)> {
+            let mut connected = vec![
+                (integrations::GITHUB, &self.github),
+                (integrations::LINEAR, &self.linear),
+                (integrations::ATLASSIAN, &self.atlassian),
+            ];
+            if self.calendars {
+                connected.push((integrations::MICROSOFT, &self.outlook));
+                connected.push((integrations::CALENDAR, &self.calendar));
+            }
+
+            connected
+        }
+
+        /// Connect one account of each.
+        pub async fn connect(&self, pool: &SqlitePool) {
+            for (service, stub) in self.connected() {
+                // An Atlassian account is keyed by its site, and a calendar's
+                // credential is its address.
+                let key = stub.host.trim_start_matches("http://");
+                let kind = match service {
+                    integrations::GITHUB | integrations::MICROSOFT => integrations::OAUTH,
+                    _ => integrations::API_KEY,
+                };
+
+                integrations::save(
+                    pool,
+                    NewAccount {
+                        service,
+                        account_key: key,
+                        identity: Some("sam@example.com"),
+                        credential_kind: kind,
+                        access_token: &stub.host,
+                        refresh_token: None,
+                        expires_at: None,
+                        scopes: None,
+                        client_id: None,
+                        client_secret: None,
+                    },
+                )
+                .await
+                .expect("should store a credential");
+            }
+        }
+    }
+
+    /// Wait for a read of [`Everything`], and check how it was asked.
+    pub async fn read_together<T>(
+        services: &Everything,
+        read: impl std::future::Future<Output = T>,
+    ) -> T {
+        let found = tokio::time::timeout(Duration::from_secs(10), read)
+            .await
+            .expect("every service should be asked before any of them has answered");
+
+        for (name, service) in services.connected() {
+            assert!(service.asked() > 0, "{name} was not asked");
+            assert_eq!(
+                service.most_at_once(),
+                1,
+                "{name} should be asked one thing at a time"
+            );
+        }
+
+        found
+    }
+
+    fn start(answer: fn(&str) -> String, delay: u64, all_asked: Arc<Barrier>) -> Service {
+        let (host, listener) = reserve();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let service = Service {
+            host,
+            asked: asked.clone(),
+            most: most.clone(),
+        };
+
+        tokio::spawn(async move {
+            let listener = TcpListener::from_std(listener).expect("should adopt the listener");
+            let in_hand = Arc::new(AtomicUsize::new(0));
+
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let (asked, most) = (asked.clone(), most.clone());
+                let (in_hand, all_asked) = (in_hand.clone(), all_asked.clone());
+
+                tokio::spawn(async move {
+                    let request = request(&mut socket).await;
+                    let first = asked.fetch_add(1, Ordering::SeqCst) == 0;
+                    most.fetch_max(in_hand.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+
+                    if first {
+                        all_asked.wait().await;
+                    }
+                    tokio::time::sleep(Duration::from_millis(delay)).await;
+
+                    let body = answer(&request);
+                    // Before the reply goes, or the next request could arrive
+                    // while this one still counts.
+                    in_hand.fetch_sub(1, Ordering::SeqCst);
+                    let _ = socket
+                        .write_all(
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                                 Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                                body.len()
+                            )
+                            .as_bytes(),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        service
+    }
+
+    /// One request, headers and body.
+    async fn request(socket: &mut TcpStream) -> String {
+        let mut request = String::new();
+        let mut chunk = [0_u8; 4096];
+
+        loop {
+            let read = socket.read(&mut chunk).await.unwrap_or(0);
+            request.push_str(&String::from_utf8_lossy(&chunk[..read]));
+
+            if read == 0 {
+                return request;
+            }
+            if let Some((headers, body)) = request.split_once("\r\n\r\n") {
+                let expected = headers
+                    .to_lowercase()
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:")?.trim().parse().ok())
+                    .unwrap_or(0);
+
+                if body.len() >= expected {
+                    return request;
+                }
+            }
+        }
+    }
+
+    fn github(request: &str) -> String {
+        // The search for issues, by what it was asked for.
+        let (number, title) = if request.contains("review-requested") {
+            (2, "Review me")
+        } else if request.contains("is%3Amerged") || request.contains("merged%3A") {
+            (3, "Merged already")
+        } else if request.contains("is%3Aissue") {
+            (4, "An issue")
+        } else if request.starts_with("GET /search/issues") {
+            (1, "My pull request")
+        } else {
+            // The GraphQL searches: what holds a pull request up, and a
+            // listed person's own.
+            return r#"{"data":{"search":{"nodes":[]}}}"#.to_string();
+        };
+        let now = chrono::Utc::now().to_rfc3339();
+
+        format!(
+            r#"{{ "total_count": 1, "items": [{{
+                "number": {number}, "title": "{title}", "state": "open",
+                "html_url": "https://github.com/acme/api/pull/{number}",
+                "repository_url": "https://api.github.com/repos/acme/api",
+                "created_at": "{now}", "updated_at": "{now}",
+                "pull_request": {{ "merged_at": "{now}" }} }}] }}"#
+        )
+    }
+
+    fn outlook(request: &str) -> String {
+        if request.contains("calendarView") {
+            // All day, so it is on the agenda whatever the time is.
+            let today = chrono::Local::now().date_naive();
+
+            format!(
+                r#"{{"value":[{{"subject":"Offsite","isAllDay":true,
+                    "start":{{"dateTime":"{today}T00:00:00.0000000","timeZone":"UTC"}},
+                    "end":{{"dateTime":"{}T00:00:00.0000000","timeZone":"UTC"}}}}]}}"#,
+                today + chrono::Duration::days(1)
+            )
+        } else {
+            r#"{"value":[{"subject":"Budget","isRead":false,
+                "from":{"emailAddress":{"name":"Priya"}},
+                "receivedDateTime":"2026-08-28T07:00:00Z"}]}"#
+                .to_string()
+        }
+    }
+
+    fn calendar(_: &str) -> String {
+        let today = chrono::Local::now().date_naive();
+
+        [
+            "BEGIN:VCALENDAR".to_string(),
+            "BEGIN:VEVENT".to_string(),
+            "UID:1".to_string(),
+            format!("DTSTART;VALUE=DATE:{}", today.format("%Y%m%d")),
+            "SUMMARY:School holiday".to_string(),
+            "END:VEVENT".to_string(),
+            "END:VCALENDAR".to_string(),
+            String::new(),
+        ]
+        .join("\r\n")
+    }
+
+    fn linear(_: &str) -> String {
+        r#"{"data":{"viewer":{"name":"Sam","email":"sam@example.com"},"issues":{"nodes":[
+            {"identifier":"REC-42","title":"Read Linear","priority":0,
+             "state":{"name":"In Progress","type":"started"}}]}}}"#
+            .to_string()
+    }
+
+    fn atlassian(request: &str) -> String {
+        if request.contains("/wiki/") {
+            r#"{"results":[{"title":"Runbook","url":"/x",
+                "resultGlobalContainer":{"title":"Platform"}}]}"#
+                .to_string()
+        } else if request.contains("/user/search") {
+            r#"[{"accountId":"5b10","displayName":"Dana Vance","active":true,
+                "accountType":"atlassian"}]"#
+                .to_string()
+        } else {
+            r#"{"issues":[{"key":"PROJ-7","fields":{"summary":"Migrate the tenant",
+                "status":{"name":"In Review"}}}]}"#
+                .to_string()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

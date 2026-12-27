@@ -35,7 +35,7 @@ use crate::github;
 use crate::linear;
 use crate::recipe;
 use crate::session::GithubSession;
-use crate::sources::{self, JiraIssues};
+use crate::sources::{self, Found, JiraIssues};
 
 /// Where an item lives.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -736,6 +736,7 @@ pub fn report(items: &[Item], pulls: &[Pull], today: NaiveDate) -> String {
 pub const DEFAULT_DAYS: i64 = 7;
 
 /// What the readers found, and what they could not read.
+#[derive(Default)]
 pub struct Gathered {
     pub items: Vec<Item>,
     pub pulls: Vec<Pull>,
@@ -750,6 +751,32 @@ pub struct Gathered {
 }
 
 impl Gathered {
+    /// Add one tracker's answer.
+    fn add<T>(&mut self, tracker: Tracker, found: &Found<T>, item: impl Fn(&T) -> Item) {
+        let count = found.items.len();
+
+        self.connected |= found.connected;
+        if found.full {
+            self.full.push((tracker, count));
+        }
+        if found.answered {
+            self.read.push((tracker, count));
+            self.items.extend(found.items.iter().map(item));
+        }
+        self.unread
+            .extend(found.failed.iter().map(|why| (tracker, why.clone())));
+    }
+
+    /// Add what another source found, after what is already here.
+    fn append(&mut self, other: Self) {
+        self.items.extend(other.items);
+        self.pulls.extend(other.pulls);
+        self.read.extend(other.read);
+        self.unread.extend(other.unread);
+        self.full.extend(other.full);
+        self.connected |= other.connected;
+    }
+
     /// A sentence for each source that stopped at its own limit.
     fn cut_short(&self) -> impl Iterator<Item = String> + '_ {
         self.full.iter().map(|(tracker, count)| {
@@ -762,49 +789,27 @@ impl Gathered {
 }
 
 /// Read everything that is assigned to the user, from every connected source.
+///
+/// Every service at the same time, each one's own requests one after another;
+/// see [`crate::work::read`]. The order of the report is set here.
 pub async fn gather(context: &recipe::Context) -> Gathered {
-    let mut gathered = Gathered {
-        items: Vec::new(),
-        pulls: Vec::new(),
-        read: Vec::new(),
-        unread: Vec::new(),
-        full: Vec::new(),
-        connected: false,
-    };
+    let (linear, jira, github) = tokio::join!(
+        sources::linear_items(context, None),
+        sources::jira(context, JiraIssues::Assigned),
+        gather_github(context),
+    );
 
-    let linear = sources::linear_items(context, None).await;
-    let jira = sources::jira(context, JiraIssues::Assigned).await;
+    let mut gathered = Gathered::default();
+    gathered.add(Tracker::Linear, &linear, from_linear);
+    gathered.add(Tracker::Jira, &jira, from_jira);
+    gathered.append(github);
 
-    for (tracker, connected, answered, full, failed, items) in [
-        (
-            Tracker::Linear,
-            linear.connected,
-            linear.answered,
-            linear.full,
-            linear.failed,
-            linear.items.iter().map(from_linear).collect::<Vec<_>>(),
-        ),
-        (
-            Tracker::Jira,
-            jira.connected,
-            jira.answered,
-            jira.full,
-            jira.failed,
-            jira.items.iter().map(from_jira).collect::<Vec<_>>(),
-        ),
-    ] {
-        gathered.connected |= connected;
-        if full {
-            gathered.full.push((tracker, items.len()));
-        }
-        if answered {
-            gathered.read.push((tracker, items.len()));
-            gathered.items.extend(items);
-        }
-        for why in failed {
-            gathered.unread.push((tracker, why));
-        }
-    }
+    gathered
+}
+
+/// The user's issues and open pull requests, from every GitHub account.
+async fn gather_github(context: &recipe::Context) -> Gathered {
+    let mut gathered = Gathered::default();
 
     let accounts = recipe::github_accounts(context).await;
     gathered.connected |= !accounts.is_empty();
@@ -1056,104 +1061,91 @@ fn pull_of(team: &github::TeamPull) -> Pull {
     }
 }
 
-/// Everything assigned to one listed person, from whichever sources can say.
+/// Everything assigned to one listed person, from whichever sources can say,
+/// read the way [`gather`] reads the user's own.
 async fn gather_person(
     context: &recipe::Context,
     session: Option<&GithubSession<'_>>,
     handle: &str,
     name: Option<&str>,
 ) -> Gathered {
-    let mut gathered = Gathered {
-        items: Vec::new(),
-        pulls: Vec::new(),
-        read: Vec::new(),
-        unread: Vec::new(),
-        full: Vec::new(),
-        connected: false,
-    };
-
     // Named in the tracker only by what the user wrote beside the handle. A
     // handle alone is not what a tracker says, and a wrong name beside
     // somebody's work is worse than no sheet.
-    match name {
-        Some(name) => {
-            let linear = sources::linear_items(context, Some(name)).await;
-            let jira = sources::jira(context, JiraIssues::AssignedTo(name)).await;
+    let trackers = async {
+        let mut gathered = Gathered::default();
 
-            for (tracker, connected, answered, full, failed, items) in [
-                (
-                    Tracker::Linear,
-                    linear.connected,
-                    linear.answered,
-                    linear.full,
-                    linear.failed,
-                    linear.items.iter().map(from_linear).collect::<Vec<_>>(),
-                ),
-                (
-                    Tracker::Jira,
-                    jira.connected,
-                    jira.answered,
-                    jira.full,
-                    jira.failed,
-                    jira.items.iter().map(from_jira).collect::<Vec<_>>(),
-                ),
-            ] {
-                gathered.connected |= connected;
-                if full {
-                    gathered.full.push((tracker, items.len()));
-                }
-                if answered {
-                    gathered.read.push((tracker, items.len()));
-                    gathered.items.extend(items);
-                }
-                for why in failed {
-                    gathered.unread.push((tracker, why));
-                }
+        match name {
+            Some(name) => {
+                let (linear, jira) = tokio::join!(
+                    sources::linear_items(context, Some(name)),
+                    sources::jira(context, JiraIssues::AssignedTo(name)),
+                );
+
+                gathered.add(Tracker::Linear, &linear, from_linear);
+                gathered.add(Tracker::Jira, &jira, from_jira);
             }
+            None => gathered.unread.push((
+                Tracker::Jira,
+                "no name is written beside the handle in team.md, so Jira and Linear were not \
+                 searched"
+                    .to_string(),
+            )),
         }
-        None => gathered.unread.push((
-            Tracker::Jira,
-            "no name is written beside the handle in team.md, so Jira and Linear were not \
-             searched"
-                .to_string(),
-        )),
+
+        gathered
+    };
+    let github = async {
+        match session {
+            Some(session) => gather_github_person(session, handle).await,
+            None => Gathered::default(),
+        }
+    };
+
+    let (mut gathered, github) = tokio::join!(trackers, github);
+    gathered.append(github);
+
+    gathered
+}
+
+/// One listed person's issues and open pull requests on GitHub.
+async fn gather_github_person(session: &GithubSession<'_>, handle: &str) -> Gathered {
+    let mut gathered = Gathered {
+        connected: true,
+        ..Gathered::default()
+    };
+    let mut issues = 0;
+    let mut answered = false;
+
+    match session.assigned_issues_to(handle, recipe::PER_SOURCE).await {
+        Ok(found) => {
+            answered = true;
+            issues = found.len();
+            if issues >= usize::from(recipe::PER_SOURCE) {
+                gathered.full.push((Tracker::Github, issues));
+            }
+            gathered.items.extend(found.iter().map(from_github));
+        }
+        Err(error) => gathered.unread.push((Tracker::Github, error.to_string())),
     }
 
-    if let Some(session) = session {
-        gathered.connected = true;
-        let mut issues = 0;
-        let mut answered = false;
-
-        match session.assigned_issues_to(handle, recipe::PER_SOURCE).await {
-            Ok(found) => {
-                answered = true;
-                issues = found.len();
-                if issues >= usize::from(recipe::PER_SOURCE) {
-                    gathered.full.push((Tracker::Github, issues));
-                }
-                gathered.items.extend(found.iter().map(from_github));
-            }
-            Err(error) => gathered.unread.push((Tracker::Github, error.to_string())),
+    match session
+        .team_pulls(
+            github::TeamScope::Author(handle),
+            github::TeamKind::Open,
+            30,
+        )
+        .await
+    {
+        Ok(found) => {
+            answered = true;
+            gathered.pulls.extend(found.iter().map(pull_of));
         }
+        Err(error) => gathered.unread.push((Tracker::Github, error.to_string())),
+    }
 
-        match session
-            .team_pulls(
-                github::TeamScope::Author(handle),
-                github::TeamKind::Open,
-                30,
-            )
-            .await
-        {
-            Ok(found) => {
-                answered = true;
-                gathered.pulls.extend(found.iter().map(pull_of));
-            }
-            Err(error) => gathered.unread.push((Tracker::Github, error.to_string())),
-        }
-
-        if answered {
-            gathered.read.push((Tracker::Github, issues));
-        }
+    if answered {
+        gathered.read.push((Tracker::Github, issues));
     }
 
     gathered
@@ -1268,6 +1260,7 @@ pub async fn analyse_team(context: &recipe::Context, days: i64) -> Option<Team> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sources::test_support::{read_together, Everything};
 
     fn today() -> NaiveDate {
         NaiveDate::from_ymd_opt(2026, 10, 28).expect("a date")
@@ -1858,5 +1851,46 @@ mod tests {
             written.text
         );
         drop(server);
+    }
+
+    /// The user's own report, and one listed person's.
+    #[tokio::test]
+    async fn the_trackers_and_github_are_read_at_the_same_time() {
+        for person in [None, Some("Dana Vance")] {
+            // Neither Outlook nor a calendar holds items, so they are not asked.
+            let services = Everything::without_calendars();
+            let context = recipe::Context {
+                pool: crate::db::test_support::migrated_pool().await,
+                github: github::Client::against(&services.github.host).expect("client"),
+                microsoft: crate::microsoft::Client::against("127.0.0.1:1").expect("client"),
+                calendar: crate::calendar::Client::new().expect("client"),
+                linear: crate::linear::Client::against(&services.linear.host).expect("client"),
+                atlassian: crate::atlassian::Client::new().expect("client"),
+                atlassian_rest: crate::atlassian::rest::Rest::new().expect("client"),
+                engine: crate::llama::Client::with_base_url("http://127.0.0.1:1").expect("client"),
+                corpus: crate::corpus::Corpus::at(std::env::temp_dir()),
+                short_brief_lines: 0,
+            };
+            services.connect(&context.pool).await;
+
+            let gathered = read_together(&services, async {
+                match person {
+                    None => gather(&context).await,
+                    Some(name) => {
+                        let account = recipe::github_accounts(&context).await[0];
+                        let session = GithubSession::new(&context.pool, &context.github, account);
+
+                        gather_person(&context, Some(&session), "dvance", Some(name)).await
+                    }
+                }
+            })
+            .await;
+
+            let read: Vec<Tracker> = gathered.read.iter().map(|(tracker, _)| *tracker).collect();
+            assert_eq!(read, [Tracker::Linear, Tracker::Jira, Tracker::Github]);
+            let order: Vec<Tracker> = gathered.items.iter().map(|item| item.tracker).collect();
+            assert_eq!(order, [Tracker::Linear, Tracker::Jira, Tracker::Github]);
+            assert!(gathered.unread.is_empty(), "{:?}", gathered.unread);
+        }
     }
 }

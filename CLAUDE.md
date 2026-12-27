@@ -440,6 +440,11 @@ answered, failed}`, which keeps "not connected" (silent), "nothing there" (said)
   A read that came back full says so under `not_shown` rather than looking complete: a count where
   one is known, "at least N" or "there may be more" where the source stopped at its own limit
   (`Found::full`). The standup and `/items` say it in a sentence written in code.
+  **Services are read at the same time; one service's own requests are not.** The work overview,
+  the brief and `/items` join one future per service, so the wait is the slowest service rather
+  than all of them added up, and GitHub's own guidance is to send its requests one after another.
+  The order of the answer is set where the results are put together, never by who answered first.
+  A new service gets its own future; a new read of a service goes inside that service's.
   **A period is the model's to name, and GitHub is asked with the date.** `fetch_work_overview`
   and `fetch_github_prs` take `days`; the model reads "past month" as 30 (measured on Gemma 4 E2B
   against the real catalogue: 30 of 30 right, and no tool call for "how do I prioritise a backlog?"),
@@ -601,6 +606,10 @@ from here to GitHub.
   token came from the device flow — which is how Chief signs in, so no secret is involved.
 - Every GitHub read goes through `Session`, not `Client` directly, so renewal is not something each
   caller has to remember.
+- **An account's sign-in is renewed once at a time.** A refresh token works once, so of two reads
+  refused together (a question and the background pass) the second would spend a used token and be
+  told to reconnect. It waits for the first, sees the stored token has changed and uses that. The
+  lock is per account, so a provider that never answers holds up nobody else's.
 - Tokens live in `integrations`, one row per service; reconnecting replaces the row. They are stored
   as plain text in the local database, protected by the OS user account rather than by encryption.
   Moving them to the OS keychain would be a genuine improvement.
