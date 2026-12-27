@@ -10,6 +10,9 @@
 //! [`GithubSession`] here. One example is not enough to draw a general reading
 //! abstraction from, and guessing at one would cost more than it saves.
 
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, PoisonError};
+
 use sqlx::SqlitePool;
 
 use crate::atlassian;
@@ -17,6 +20,23 @@ use crate::github::{self, Client, PullRequest, State};
 use crate::integrations;
 use crate::microsoft;
 use crate::oauth::Provider;
+
+/// The accounts that have been renewed since Chief started, each with the lock
+/// a renewal holds.
+static RENEWING: Mutex<BTreeMap<i64, Arc<tokio::sync::Mutex<()>>>> = Mutex::new(BTreeMap::new());
+
+/// The lock one account's renewals take turns on.
+///
+/// One per account and not one for all of them, so a provider that is slow to
+/// answer holds up nobody else's sign-in.
+fn renewal_lock(account_id: i64) -> Arc<tokio::sync::Mutex<()>> {
+    RENEWING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entry(account_id)
+        .or_default()
+        .clone()
+}
 
 /// A conversation with one connected account.
 pub struct Session<'a, P: Provider> {
@@ -97,8 +117,21 @@ impl<'a, P: Provider> Session<'a, P> {
     /// Without a refresh token or a client id there is nothing to try, and the
     /// caller reports that the user should reconnect rather than failing
     /// silently.
-    pub async fn renew(&self) -> Result<Option<String>, P::Error> {
+    ///
+    /// **One at a time per account.** A refresh token works once: of two reads
+    /// refused at the same moment, such as a question and the background pass,
+    /// the second would spend a token the first had already used and be told to
+    /// reconnect an account that is fine. So the second waits, sees that the
+    /// stored token is no longer the one it was `refused` with, and uses that.
+    async fn renew(&self, refused: &str) -> Result<Option<String>, P::Error> {
+        let lock = renewal_lock(self.account_id);
+        let _turn = lock.lock().await;
+
         let credentials = self.credentials().await?;
+
+        if credentials.access_token != refused {
+            return Ok(Some(credentials.access_token));
+        }
 
         // **The account's own registration wins.** One OAuth client cannot
         // exchange another's refresh token, so a credential that recorded the
@@ -160,12 +193,12 @@ impl<'a, P: Provider> Session<'a, P> {
         F: Fn(String) -> Fut,
         Fut: std::future::Future<Output = Result<T, P::Error>>,
     {
-        match read(token).await {
+        match read(token.clone()).await {
             Err(refusal) if P::is_token_rejected(&refusal) => {
                 // Nothing to renew with — no refresh token, or a build with no
                 // client id — leaves the refusal standing, and that is the
                 // error that tells the user to reconnect.
-                let renewed = self.renew().await?.ok_or(refusal)?;
+                let renewed = self.renew(&token).await?.ok_or(refusal)?;
 
                 read(renewed).await
             }
@@ -744,11 +777,11 @@ mod tests {
         let reads = std::cell::Cell::new(0);
 
         let answer = session
-            .renewing("stale".to_string(), |token| {
+            .renewing("gho_old".to_string(), |token| {
                 reads.set(reads.get() + 1);
 
                 async move {
-                    if token == "stale" {
+                    if token == "gho_old" {
                         Err(ReuserError("rejected".to_string()))
                     } else {
                         Ok(token)
@@ -767,7 +800,7 @@ mod tests {
         let (pool, account_id) = connected(Some("ghr_old")).await;
 
         Session::with_client_id(&pool, &Reuser, account_id, "reuser-client")
-            .renew()
+            .renew("gho_old")
             .await
             .expect("the renewal should succeed");
 
@@ -781,6 +814,152 @@ mod tests {
             stored.refresh_token.as_deref(),
             Some("ghr_old"),
             "a provider that reuses its refresh token must not lose it"
+        );
+    }
+
+    /// A provider whose refresh tokens work once, as GitHub's and Atlassian's
+    /// do. `slow` is the client id whose renewals never come back.
+    struct SingleUse {
+        /// Every refresh token it was sent.
+        spent: Mutex<Vec<String>>,
+    }
+
+    impl SingleUse {
+        fn new() -> Self {
+            Self {
+                spent: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn spent(&self) -> Vec<String> {
+            self.spent.lock().expect("not poisoned").clone()
+        }
+    }
+
+    impl Provider for SingleUse {
+        const SERVICE: &'static str = "single-use";
+
+        type Error = ReuserError;
+
+        fn endpoints(&self) -> crate::oauth::Endpoints {
+            Reuser.endpoints()
+        }
+
+        fn client_id(&self) -> Result<String, ReuserError> {
+            Reuser.client_id()
+        }
+
+        fn environment_client_id(&self) -> Option<String> {
+            None
+        }
+
+        fn scopes(&self) -> &'static [&'static str] {
+            &[]
+        }
+
+        async fn refresh(
+            &self,
+            client_id: &str,
+            refresh_token: &str,
+        ) -> Result<crate::oauth::Tokens, ReuserError> {
+            if client_id == "slow" {
+                std::future::pending::<()>().await;
+            }
+
+            let used = {
+                let mut spent = self.spent.lock().expect("not poisoned");
+                let used = spent.iter().any(|one| one == refresh_token);
+                spent.push(refresh_token.to_string());
+                used
+            };
+
+            // The reply takes a moment, which is when the other read arrives.
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+            if used {
+                return Err(ReuserError("that refresh token was used".to_string()));
+            }
+
+            Ok(crate::oauth::Tokens {
+                access_token: "fresh".to_string(),
+                refresh_token: Some("ghr_new".to_string()),
+                expires_in: None,
+            })
+        }
+
+        fn is_token_rejected(error: &ReuserError) -> bool {
+            Reuser::is_token_rejected(error)
+        }
+    }
+
+    /// A read that only the renewed token is good for.
+    async fn read_with(token: String) -> Result<String, ReuserError> {
+        if token == "fresh" {
+            Ok(token)
+        } else {
+            Err(ReuserError("rejected".to_string()))
+        }
+    }
+
+    #[tokio::test]
+    async fn two_reads_refused_at_once_renew_the_account_once() {
+        let (pool, account_id) = connected(Some("ghr_old")).await;
+        let provider = SingleUse::new();
+        // Two sessions, because each read makes its own.
+        let question = Session::with_client_id(&pool, &provider, account_id, "client");
+        let background = Session::with_client_id(&pool, &provider, account_id, "client");
+
+        let (first, second) = tokio::join!(
+            question.renewing("gho_old".to_string(), read_with),
+            background.renewing("gho_old".to_string(), read_with),
+        );
+
+        assert_eq!(first.expect("the first read should succeed"), "fresh");
+        assert_eq!(second.expect("the second read should succeed"), "fresh");
+        assert_eq!(provider.spent(), ["ghr_old"], "one renewal for both");
+    }
+
+    #[tokio::test]
+    async fn a_renewal_that_never_answers_holds_up_no_other_account() {
+        let (pool, stuck_id) = connected(Some("ghr_old")).await;
+        let other = integrations::save(
+            &pool,
+            NewAccount {
+                service: integrations::GITHUB,
+                account_key: "hubot",
+                identity: None,
+                credential_kind: OAUTH,
+                access_token: "gho_old",
+                refresh_token: Some("ghr_other"),
+                expires_at: None,
+                scopes: None,
+                client_id: None,
+                client_secret: None,
+            },
+        )
+        .await
+        .expect("should store credentials");
+        let provider = SingleUse::new();
+        let stuck = Session::with_client_id(&pool, &provider, stuck_id, "slow");
+        let working = Session::with_client_id(&pool, &provider, other.id, "client");
+
+        let answer = tokio::select! {
+            // In order, so the stuck renewal is under way before the other starts.
+            biased;
+            _ = stuck.renewing("gho_old".to_string(), read_with) => {
+                panic!("that renewal never answers")
+            }
+            answer = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                working.renewing("gho_old".to_string(), read_with),
+            ) => answer,
+        };
+
+        assert_eq!(
+            answer
+                .expect("the other account should not wait")
+                .expect("the other account should renew"),
+            "fresh"
         );
     }
 }

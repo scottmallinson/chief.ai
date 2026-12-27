@@ -601,6 +601,10 @@ from here to GitHub.
   token came from the device flow — which is how Chief signs in, so no secret is involved.
 - Every GitHub read goes through `Session`, not `Client` directly, so renewal is not something each
   caller has to remember.
+- **An account's sign-in is renewed once at a time.** A refresh token works once, so of two reads
+  refused together (a question and the background pass) the second would spend a used token and be
+  told to reconnect. It waits for the first, sees the stored token has changed and uses that. The
+  lock is per account, so a provider that never answers holds up nobody else's.
 - Tokens live in `integrations`, one row per service; reconnecting replaces the row. They are stored
   as plain text in the local database, protected by the OS user account rather than by encryption.
   Moving them to the OS keychain would be a genuine improvement.
