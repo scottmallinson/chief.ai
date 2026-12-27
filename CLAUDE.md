@@ -207,6 +207,7 @@ sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl wget file \
 src/                     React frontend
   components/            Layout, Sidebar, and view components
     ui/                  shadcn/ui primitives (generated — edit sparingly)
+    settings/            One file per card on the settings screen, which SettingsView puts in order
     views/               One component per top-level destination
   lib/                   Shared helpers (cn, navigation model)
   styles/globals.css     Tailwind entry point and design tokens
